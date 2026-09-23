@@ -18,6 +18,29 @@ host_country/citizenship are all candidate location data, not proof of
 which number format the phone digits themselves use). A number that does
 not already start with "+" is omitted entirely rather than guessed into a
 possibly-wrong country.
+
+PLACEHOLDER PROTECTION (confirmed 2026-09-23, application_eid=pQAYmzwO /
+Benivo User ID 605372 investigation): Jobvite's `mobile` field sometimes
+holds an all-zero placeholder ("0000000", or -- if ever "+"-prefixed --
+"+0000000") rather than a real, unanswered value. A string of all zero
+digits is never a real phone number, so INTERNATIONAL_PHONE_PATTERN below
+requires at least one non-zero digit, not merely "one or more digits" --
+"+0000000000" (Benivo's own doc example, notably ALSO all zeros) and
+"+639763463233" are structurally different in exactly this one respect.
+
+PHONE SOURCE SELECTION (same 2026-09-23 investigation): `mobile` is not
+always where the real number lives -- pQAYmzwO had mobile="0000000" while
+raw_payload.homePhone held the real "+639763463233". See
+select_best_phone_source() below, and
+synchronization_service.PHONE_SOURCE_SELECTION_SQL, which mirrors this same
+rule inside the bulk sync UPSERT (a single set-based SQL statement across
+the whole Jobvite table -- it cannot call this Python function per row).
+The SQL side is built directly from this module's own
+SEPARATOR_CHARS_PATTERN/INTERNATIONAL_PHONE_PATTERN string constants
+(imported, never retyped), so the two validity rules can never silently
+drift apart -- only their execution engine differs. See
+test_phone_service.py's select_best_phone_source() tests and
+test_synchronization_service.py's PHONE_SOURCE_SELECTION_SQL tests.
 """
 
 import logging
@@ -30,19 +53,32 @@ logger = logging.getLogger(__name__)
 # Nothing else is ever stripped (e.g. dots or letters would indicate a
 # shape this function isn't confident about, so the value falls through to
 # the final regex check and is omitted rather than partially "cleaned").
-_SEPARATORS_TO_STRIP = re.compile(r"[ \-()]")
+# Hyphen is last in the character class (unescaped) so this exact string is
+# valid, identically-interpreted syntax in both Python's re and Postgres's
+# regexp_replace() -- see synchronization_service.PHONE_SOURCE_SELECTION_SQL,
+# which reuses this string verbatim rather than a hand-copied equivalent.
+SEPARATOR_CHARS_PATTERN = r"[ ()-]"
 
-# The only accepted final shape: a leading "+" followed by one or more
-# digits and nothing else.
-_INTERNATIONAL_PHONE_PATTERN = re.compile(r"^\+\d+$")
+# The only accepted final shape: a leading "+", then only digits, with at
+# least one of them non-zero (rejects the "0000000"/"+0000000" placeholder
+# shape -- see the module docstring). [0-9] rather than \d deliberately --
+# \d in Python's default (Unicode) mode would also accept non-ASCII decimal
+# digit characters, which a real E.164-style number never contains; [0-9]
+# is also the form Postgres's regexp `~` operator expects. Reused verbatim
+# by synchronization_service.PHONE_SOURCE_SELECTION_SQL -- see above.
+INTERNATIONAL_PHONE_PATTERN = r"^\+[0-9]*[1-9][0-9]*$"
+
+_SEPARATORS_TO_STRIP = re.compile(SEPARATOR_CHARS_PATTERN)
+_INTERNATIONAL_PHONE_PATTERN = re.compile(INTERNATIONAL_PHONE_PATTERN)
 
 
 def normalize_phone_number(raw_phone: Optional[str]) -> Optional[str]:
     """
     Returns a cleaned "+<digits>" string, or None (omit from payload) if the
-    value is blank, or doesn't already look like an international number
-    after removing harmless separators. Never derives or guesses a country
-    code -- a bare national/local number always resolves to None.
+    value is blank, doesn't already look like an international number after
+    removing harmless separators, or is an all-zero placeholder ("0000000",
+    "+0000000", ...). Never derives or guesses a country code -- a bare
+    national/local number always resolves to None.
     """
     if not raw_phone:
         return None
@@ -58,6 +94,38 @@ def normalize_phone_number(raw_phone: Optional[str]) -> Optional[str]:
         return cleaned
 
     logger.info(
-        "Jobvite phone value does not resolve to a safe international format -- omitting from Benivo Create User payload rather than guessing a country code."
+        "Jobvite phone value does not resolve to a safe, non-placeholder international format -- omitting from Benivo Create User payload rather than guessing a country code."
     )
+    return None
+
+
+def select_best_phone_source(
+    mobile: Optional[str],
+    home_phone: Optional[str],
+    work_phone: Optional[str],
+) -> Optional[str]:
+    """
+    Returns the RAW value (not normalized -- see module docstring's "synced
+    as-is" contract) of the first candidate, in mobile -> home_phone ->
+    work_phone priority order, that normalize_phone_number() would accept.
+    None if none of the three do.
+
+    Never chooses based on NULL/blank alone -- a non-blank but invalid
+    mobile (a placeholder, or a bare national number with no "+") is
+    skipped in favor of a later candidate that actually resolves, exactly
+    like a blank one would be. Never derives or guesses a country code for
+    any candidate.
+
+    This is the pure-Python reference implementation of the same selection
+    rule synchronization_service.PHONE_SOURCE_SELECTION_SQL runs in bulk,
+    set-based SQL for the whole Jobvite table (which cannot call this
+    function per row) -- see that module for why both exist, and this
+    function's own tests in test_phone_service.py for the case-by-case
+    selection behavior. Available for direct use by any future
+    single-candidate (non-bulk) code path that has all three raw fields.
+    """
+    for candidate in (mobile, home_phone, work_phone):
+        if normalize_phone_number(candidate) is not None:
+            return candidate
+
     return None

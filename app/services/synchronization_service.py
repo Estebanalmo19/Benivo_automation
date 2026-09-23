@@ -12,6 +12,7 @@ import psycopg2
 
 from app.clients.database_client import transaction
 from app.models.domain import MOBILITY_WORKFLOW_STATE, NO_LONGER_ELIGIBLE, POSTED
+from app.services.phone_service import INTERNATIONAL_PHONE_PATTERN, SEPARATOR_CHARS_PATTERN
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,46 @@ DEFAULT_BENIVO_STATUS = "PENDING"
 # anywhere in jv_arrise_data_schema.jobvite_applications (application
 # customFields, job customFields, and top-level candidate/application keys
 # were all inspected) and are deliberately NOT included here.
-_UPSERT_SQL = """
+#
+# phone_number source selection (confirmed 2026-09-23, application_eid=
+# pQAYmzwO / Benivo User ID 605372 investigation): plain `j.mobile AS
+# phone_number` was the ORIGINAL, INCORRECT rule -- pQAYmzwO's own
+# mobile="0000000" (an all-zero placeholder) while the real, "+"-prefixed
+# number a recruiter had entered lived in raw_payload.homePhone instead
+# (a top-level candidate field, sibling of `mobile`, NOT a customField).
+# raw_payload.workPhone is a third, rarely-populated sibling. Priority
+# mobile -> homePhone -> workPhone: the first candidate that would resolve
+# to a valid, non-placeholder Benivo phoneNumber is stored AS-IS (raw,
+# unnormalized -- phone_service.normalize_phone_number() remains the one
+# place that actually cleans/validates the value, at posting time, exactly
+# like the pre-existing "synced as-is" contract for mobile alone). A
+# candidate is never chosen based on NULL/blank alone -- an invalid but
+# non-blank mobile (placeholder or bare national number) is skipped in
+# favor of a later candidate that actually resolves.
+#
+# This UPSERT is one bulk, set-based SQL statement across the whole
+# Jobvite table -- it cannot call phone_service.normalize_phone_number()
+# per row. PHONE_SOURCE_SELECTION_SQL below is instead built directly from
+# that module's own SEPARATOR_CHARS_PATTERN/INTERNATIONAL_PHONE_PATTERN
+# string constants (imported above, never retyped), so this SQL rule and
+# the Python function can never silently drift on WHAT counts as valid --
+# only their execution engine differs. See
+# phone_service.select_best_phone_source() for the equivalent pure-Python
+# selection logic, and test_synchronization_service.py for tests proving
+# the two share the exact same pattern text.
+PHONE_SOURCE_SELECTION_SQL = f"""(
+        CASE
+            WHEN regexp_replace(COALESCE(j.mobile, ''), '{SEPARATOR_CHARS_PATTERN}', '', 'g') ~ '{INTERNATIONAL_PHONE_PATTERN}'
+                THEN j.mobile
+            WHEN regexp_replace(COALESCE(j.raw_payload->>'homePhone', ''), '{SEPARATOR_CHARS_PATTERN}', '', 'g') ~ '{INTERNATIONAL_PHONE_PATTERN}'
+                THEN j.raw_payload->>'homePhone'
+            WHEN regexp_replace(COALESCE(j.raw_payload->>'workPhone', ''), '{SEPARATOR_CHARS_PATTERN}', '', 'g') ~ '{INTERNATIONAL_PHONE_PATTERN}'
+                THEN j.raw_payload->>'workPhone'
+            ELSE NULL
+        END
+    ) AS phone_number"""
+
+_UPSERT_SQL = f"""
 INSERT INTO benivo.candidates (
     application_eid,
     candidate_eid,
@@ -139,7 +179,7 @@ SELECT
     LOWER(TRIM(j.email)) AS email,
     j.first_name,
     j.last_name,
-    j.mobile AS phone_number,
+    {PHONE_SOURCE_SELECTION_SQL},
     j.workflow_state,
     cf->>'value' AS is_relocation_required,
     j.job_title,

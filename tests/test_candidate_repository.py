@@ -162,6 +162,40 @@ def test_full_report_fields_includes_dealer_shuffler_and_mobility_support():
     assert candidate_repository.MOBILITY_SUPPORT_SUBQUERY in candidate_repository.FULL_REPORT_FIELDS
 
 
+# ---------------------------------------------------------------------------
+# FULL_REPORT_FIELDS gender bug (confirmed 2026-09-23, phoneNumber/gender
+# UAT investigation): FULL_REPORT_FIELDS previously omitted c.gender while
+# READY_CANDIDATE_FIELDS already included it -- get_candidate_by_application_
+# eid() (the ONLY caller of FULL_REPORT_FIELDS) backs both the explicit
+# UAT-override path (posting_service.validate_uat_candidate()) and the
+# approved-batch path (approved_batch_service._evaluate_single()), neither
+# of which goes through get_ready_candidates()/READY_CANDIDATE_FIELDS -- so
+# both paths silently lost gender even for a real Jobvite Male/Female value,
+# unlike the normal bulk-selection path.
+# ---------------------------------------------------------------------------
+
+def test_full_report_fields_includes_gender():
+    assert "c.gender" in candidate_repository.FULL_REPORT_FIELDS
+
+
+def test_ready_candidate_fields_also_includes_gender_unchanged():
+    # No regression: get_ready_candidates() already returned gender before
+    # this fix and must continue to.
+    assert "c.gender" in candidate_repository.READY_CANDIDATE_FIELDS
+
+
+def test_get_candidate_by_application_eid_query_selects_gender():
+    context_manager, cursor = _fake_db_cursor()
+    cursor.fetchone.return_value = {"application_eid": "APP-1", "gender": "Male"}
+
+    with patch("app.repositories.candidate_repository.db_cursor", return_value=context_manager):
+        result = candidate_repository.get_candidate_by_application_eid("APP-1")
+
+    sql, _params = cursor.execute.call_args[0]
+    assert "c.gender" in sql
+    assert result["gender"] == "Male"
+
+
 def test_reporting_fields_includes_dealer_shuffler_mobility_support_and_is_vip():
     # is_vip/home_country/current_country were previously missing from
     # REPORTING_FIELDS entirely (Pending Office Mapping / Pending Recruiter

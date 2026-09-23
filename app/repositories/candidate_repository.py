@@ -67,7 +67,7 @@ FULL_REPORT_FIELDS = f"""
     c.id, c.application_eid, c.candidate_eid, c.email, c.first_name, c.last_name,
     c.workflow_state, c.is_relocation_required, c.start_date, c.workplace,
     c.job_title, c.requisition_id, c.department, c.location, c.benivo_status,
-    c.is_vip, c.home_country, c.home_city, c.phone_number, c.benivo_assignment_id,
+    c.is_vip, c.home_country, c.home_city, c.phone_number, c.gender, c.benivo_assignment_id,
     c.current_country, c.agency_name, c.created_at, c.updated_at,
     {DEALER_SHUFFLER_SUBQUERY},
     {MOBILITY_SUPPORT_SUBQUERY}

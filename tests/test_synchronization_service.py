@@ -40,7 +40,11 @@ def test_upsert_sql_defaults_is_vip_false_when_mobility_vip_absent_or_no():
     assert "COALESCE(" in sql
     assert "= 'Yes'" in sql
     assert "AS is_vip" in sql
-    coalesce_to_is_vip = sql.split("COALESCE(")[1].split("AS is_vip")[0]
+    # rsplit, not split: PHONE_SOURCE_SELECTION_SQL's own COALESCE(...) calls
+    # (mobile/homePhone/workPhone validity guards) now appear earlier in the
+    # SQL, before is_vip's -- the LAST "COALESCE(" before "AS is_vip" is the
+    # one that actually feeds it.
+    coalesce_to_is_vip = sql.split("AS is_vip")[0].rsplit("COALESCE(", 1)[1]
     assert "FALSE" in coalesce_to_is_vip
 
 
@@ -272,3 +276,109 @@ def test_upsert_sql_gender_does_not_normalize_undefined_value():
 
     assert "NULLIF" not in select_expr
     assert "CASE" not in select_expr
+
+
+# ---------------------------------------------------------------------------
+# phone_number source selection (confirmed 2026-09-23, application_eid=
+# pQAYmzwO / Benivo User ID 605372 investigation): mobile -> homePhone ->
+# workPhone priority, each candidate validated with the exact same rule as
+# phone_service.normalize_phone_number() -- see PHONE_SOURCE_SELECTION_SQL's
+# own module comment for why this bulk sync can't just call that function
+# per row, and phone_service.select_best_phone_source() for the equivalent
+# pure-Python selection logic (this file cannot execute the SQL against a
+# real database, so these tests assert on the SQL text and on the imported
+# pattern constants, mirroring every other _UPSERT_SQL test in this file).
+# ---------------------------------------------------------------------------
+
+def test_phone_source_selection_still_refreshed_on_conflict():
+    sql = synchronization_service._UPSERT_SQL
+    assert "phone_number = EXCLUDED.phone_number" in sql.split("DO UPDATE SET")[1]
+
+    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    assert "phone_number" in insert_columns
+
+
+def test_phone_source_selection_priority_order_is_mobile_then_home_then_work():
+    case_expr = synchronization_service.PHONE_SOURCE_SELECTION_SQL
+
+    mobile_idx = case_expr.find("j.mobile")
+    home_idx = case_expr.find("homePhone")
+    work_idx = case_expr.find("workPhone")
+
+    assert mobile_idx != -1 and home_idx != -1 and work_idx != -1
+    assert mobile_idx < home_idx < work_idx
+    assert case_expr.rstrip().endswith("AS phone_number")
+
+
+def test_phone_source_selection_reads_home_and_work_phone_from_raw_payload_not_a_custom_field():
+    # homePhone/workPhone are top-level candidate fields (siblings of
+    # mobile), NOT application.customField/job.customField entries -- no
+    # jsonb_array_elements/fieldCode lookup for either.
+    case_expr = synchronization_service.PHONE_SOURCE_SELECTION_SQL
+
+    assert "j.raw_payload->>'homePhone'" in case_expr
+    assert "j.raw_payload->>'workPhone'" in case_expr
+    assert "customField" not in case_expr
+
+
+def test_phone_source_selection_each_candidate_guarded_by_coalesce_blank_default():
+    # A NULL candidate must never make regexp_replace/the `~` match itself
+    # error or behave unpredictably -- each candidate is COALESCE()'d to ''
+    # before the same regex check normalize_phone_number() applies.
+    case_expr = synchronization_service.PHONE_SOURCE_SELECTION_SQL
+
+    assert case_expr.count("COALESCE(") == 3
+    assert "COALESCE(j.mobile, '')" in case_expr
+    assert "COALESCE(j.raw_payload->>'homePhone', '')" in case_expr
+    assert "COALESCE(j.raw_payload->>'workPhone', '')" in case_expr
+
+
+def test_phone_source_selection_sql_reuses_phone_service_pattern_constants_verbatim():
+    # The whole point of importing these rather than hand-copying equivalent
+    # regex text: the SQL validity rule and phone_service.normalize_phone_
+    # number()'s Python validity rule can never silently drift apart.
+    from app.services.phone_service import INTERNATIONAL_PHONE_PATTERN, SEPARATOR_CHARS_PATTERN
+
+    case_expr = synchronization_service.PHONE_SOURCE_SELECTION_SQL
+
+    assert case_expr.count(SEPARATOR_CHARS_PATTERN) == 3
+    assert case_expr.count(INTERNATIONAL_PHONE_PATTERN) == 3
+    assert synchronization_service.SEPARATOR_CHARS_PATTERN == SEPARATOR_CHARS_PATTERN
+    assert synchronization_service.INTERNATIONAL_PHONE_PATTERN == INTERNATIONAL_PHONE_PATTERN
+
+
+def test_phone_source_selection_sql_pattern_agrees_with_normalize_phone_number():
+    # Parity check: for a spread of raw values (including the exact
+    # pQAYmzwO shapes), the SQL regex embedded in PHONE_SOURCE_SELECTION_SQL
+    # must accept/reject exactly the same values as
+    # phone_service.normalize_phone_number() does, since Postgres's `~`
+    # operator and Python's `re` both support this simple pattern's syntax
+    # identically.
+    import re as re_module
+
+    from app.services.phone_service import INTERNATIONAL_PHONE_PATTERN, SEPARATOR_CHARS_PATTERN, normalize_phone_number
+
+    separator_re = re_module.compile(SEPARATOR_CHARS_PATTERN)
+    international_re = re_module.compile(INTERNATIONAL_PHONE_PATTERN)
+
+    def sql_would_accept(raw_value):
+        cleaned = separator_re.sub("", raw_value or "")
+        return bool(international_re.match(cleaned))
+
+    examples = [
+        "+639763463233",  # pQAYmzwO's real homePhone value
+        "0000000",         # pQAYmzwO's placeholder mobile value
+        "+0000000",
+        "+00000000000",
+        "",
+        None,
+        "0721123456",
+        "+44 7700 900123",
+        "+40-721-123-456",
+        "+(353) 87 123 4567",
+        "+44 abc 900123",
+        "++447700900123",
+    ]
+
+    for raw_value in examples:
+        assert sql_would_accept(raw_value) == (normalize_phone_number(raw_value) is not None), raw_value
