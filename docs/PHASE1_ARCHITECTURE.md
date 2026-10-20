@@ -283,6 +283,126 @@ who `get_ready_candidates()` will pick up next run), `Already Posted`.
 
 ---
 
+## HiBob Date Reconciliation (read-only observation, 2026-10-20)
+
+Requirement (Mihai): HR creates the HiBob profile a few hours after the
+Benivo case. The Bob dates should flow into the existing Benivo assignment,
+and later Bob changes should follow. Benivo creation must never depend on
+HiBob. Confirmed rules (2026-10-20):
+
+- **Start Date** = the LATEST valid HiBob Start Date among the person's
+  profiles (no new-hire / internal-mover distinction: "latest start dates
+  will be great, keep it simple").
+- **End Date** = HiBob "Last Working Day" (`employee.lastDayOfWork`) of that
+  SAME selected profile. Never mixed across profiles.
+- No historical backfill. The feature is prospective for Production.
+
+**Status: READ-ONLY.** `app/services/bob_reconciliation_service.py` reads
+and compares. It never calls a Benivo write endpoint, never writes HiBob,
+and never writes `benivo.post_log`/`benivo.candidates`. **Remaining
+blocker (Benivo):** whether `PATCH /clients/v1/Case` can update
+`startDateOfAssignment`/`endDateOfAssignment` on an existing case -- exact
+property names, date format, partial-update and `null` behavior. Only
+`hostJobRole` and `homeLocation.country` are confirmed today. **Also open
+(found 2026-10-20):** the email user-lookup (`/v3/api/user/userassignment`)
+returned `user: null` for 40 of 41 UAT cases this automation created --
+including one it had found on 2026-09-08 -- so a confirmed way to read an
+existing case's current dates (ideally by caseId) is needed as well.
+
+**Activation boundary:** `HIBOB_RECONCILIATION_GO_LIVE_AT` (ISO 8601 with
+timezone, unset by default = step not run at all). The cohort is
+`benivo.post_log` `CREATE_USER`/`SUCCESS` rows with `posted_at >=` that
+timestamp, joined to their `POSTED` candidate (`ALREADY_EXISTS` is
+excluded). Historical cases are never selected. caseId and match email come
+from that CREATE_USER row. `POSTED` is never changed by sync
+(`_MARK_OUT_OF_SCOPE_SQL`), so a Jobvite workflow move never drops a case.
+There is no stop rule yet: cases stay in scope until a confirmed Benivo
+"closed assignment" status exists.
+
+**HiBob source** -- `hibob_etl.employees` (same Postgres, refreshed by the
+separate HiBob ETL 3x/day). No HiBob API call is made. Columns, confirmed
+against the HiBob field catalogue (`heinons+master hibob/output/
+hibob_fields_live_20260722.json`) and real data:
+
+| Purpose | Column | HiBob field | Format |
+|---|---|---|---|
+| match key | `raw_root_email` | `root.email` | exact, trimmed, case-insensitive -- never names |
+| stable id | `hibob_root_id` | `root.id` | unique |
+| Start Date | `raw_work_startdate` | `work.startDate` ("Start date", type date) | `YYYY-MM-DD` |
+| End Date | `raw_employee_lastdayofwork` | `employee.lastDayOfWork` ("Last day of work", type date) | `YYYY-MM-DD` (100% ISO; `hr_*` twin is the same date as `DD/MM/YYYY`; distinct from `internal.terminationDate`) |
+
+Employee/lifecycle status is not read and never gates anything.
+
+**Freshness:** the ETL upserts every profile HiBob returns but never
+deletes profiles HiBob stops returning (2026-10-20: 23,821 current rows +
+932 stale). Only rows with `updated_at >=` the latest SUCCESSFUL
+`hibob_etl.etl_run_history` run for `hibob_etl.employees` take part in
+selection. Stale rows are counted in diagnostics. If no successful run is
+recorded, the step fails closed (`BOB_SOURCE_UNAVAILABLE`).
+
+**Bob record selection** (`select_bob_record()`), deterministic:
+1. blank email -> `MATCH_KEY_MISSING`; no current rows -> `BOB_PROFILE_NOT_FOUND`.
+2. rows with a valid Start Date compete. Blank/malformed ones are counted
+   but never selected. None valid -> `BOB_START_DATE_INVALID` (any
+   malformed) else `BOB_START_DATE_MISSING`.
+3. the latest valid Start Date wins. Rows tied on it must agree on Last
+   Working Day (same date, both null, or the identical raw value),
+   otherwise `MATCH_AMBIGUOUS`.
+4. equivalent tied rows give the same outcome whichever is chosen. The
+   smallest `hibob_root_id` is reported, so the choice never depends on
+   database row order.
+
+**Comparison target = live Benivo:** one token per run;
+`benivo_client.get_user_assignments()` reads the full assignments list
+(`find_user_by_email()` is untouched). The assignment is selected strictly
+by `assignmentId == caseId`. Benivo dates are calendar-date values:
+date-only, or that date at exactly `T00:00:00` with optional zero fraction
+and optional `Z`/`±HH:MM`. The literal date component is compared, never
+timezone-converted. Anything else is `BENIVO_DATE_UNEXPECTED_FORMAT`.
+
+- Start: `SAME` / `DIFFERENT`.
+- End: Bob present -> `SAME` / `DIFFERENT` (Benivo null = `DIFFERENT`). Bob
+  null -> `SAME` if Benivo is also null, else `NO_BOB_END_DATE`. This is
+  **never** a request to clear Benivo, since `null` behavior is unconfirmed.
+  A malformed Bob Last Working Day -> `BOB_END_DATE_INVALID`.
+- Benivo returned no user for the case email -> `BENIVO_USER_NOT_FOUND`
+  (observed in UAT 2026-10-20 for most posted cases -- see the remaining
+  blocker: a confirmed read model for an existing case is needed).
+- Result: `BOTH_UPDATE_REQUIRED` / `START_UPDATE_REQUIRED` /
+  `END_UPDATE_REQUIRED` / `NO_CHANGE` -- report values only, not write
+  authorizations. Bob is the source of truth for these fields, so manual
+  Benivo edits would converge back to Bob once a write path exists.
+
+**Dry run:** `BENIVO_DRY_RUN` governs writes, and this step has none, so it
+does not apply. The step is opted into only by
+`HIBOB_RECONCILIATION_GO_LIVE_AT`. Its only Benivo calls are a token
+request and read-only user lookups (POST-shaped but non-mutating). This
+gives a true observation mode: Bob read + Benivo read + comparison/report,
+zero writes. When a write path is added, `BENIVO_DRY_RUN` will gate the
+PATCH.
+
+**Failure isolation:** each case is evaluated in its own `try`; one
+failure never stops the next case. HiBob unavailable ->
+`BOB_SOURCE_UNAVAILABLE` step; config/cohort failure -> `FAILED` step
+(`app.main._run_bob_reconciliation()` never raises). Sync/classify/post
+results are untouched, and the report is still generated and delivered.
+
+**Reporting:** Executive Summary section "HiBob Date Reconciliation
+(read-only)" (status + counts), and a "Bob Date Reconciliation" sheet
+only when the step ran (masked email, no names, `write_authorization` =
+`NOT AUTHORIZED (read-only foundation)` on every row). Nothing is
+persisted, so the report is the only record of each run's comparison.
+
+**For the future write path (not implemented):** one `post_log` row per
+real PATCH, `action='UPDATE_BOB_DATES'`, `status` `SUCCESS`/`FAILED`.
+That requires narrowing `ux_benivo_post_terminal_application_action` to
+the one-time actions (`CREATE_USER`, `UPDATE_CASE`) in a new migration,
+so repeated legitimate successes don't collide with the uniqueness rule.
+"Posting Results" must also be filtered to the posting actions at the
+same time.
+
+---
+
 ## Phase 2
 
 Phase 2 adds:

@@ -21,6 +21,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from app import config
 from app.clients import benivo_client
+from app.models import bob_reconciliation as rc
 from app.models.domain import (
     ACTION_CREATE_USER,
     ACTION_UPDATE_CASE,
@@ -113,6 +114,28 @@ _SEMANTIC_STRING_VALUES = {
     "MISSING": "warning",
     "FAILED": "error",
     "POST_FAILED": "error",
+    # HiBob date reconciliation (read-only) result/comparison values.
+    rc.NO_CHANGE: "success",
+    rc.MATCH_SELECTED: "success",
+    rc.COMPARISON_SAME: "success",
+    rc.START_UPDATE_REQUIRED: "warning",
+    rc.END_UPDATE_REQUIRED: "warning",
+    rc.BOTH_UPDATE_REQUIRED: "warning",
+    rc.COMPARISON_DIFFERENT: "warning",
+    rc.COMPARISON_NO_BOB_END_DATE: "info",
+    rc.BOB_PROFILE_NOT_FOUND: "info",
+    rc.MATCH_AMBIGUOUS: "warning",
+    rc.BOB_START_DATE_MISSING: "warning",
+    rc.MATCH_KEY_MISSING: "error",
+    rc.BOB_START_DATE_INVALID: "error",
+    rc.BOB_END_DATE_INVALID: "error",
+    rc.BENIVO_LOOKUP_FAILED: "error",
+    rc.BENIVO_USER_NOT_FOUND: "error",
+    rc.BENIVO_ASSIGNMENT_NOT_FOUND: "error",
+    rc.BENIVO_ASSIGNMENT_AMBIGUOUS: "error",
+    rc.BENIVO_START_DATE_MISSING: "error",
+    rc.BENIVO_DATE_UNEXPECTED_FORMAT: "error",
+    rc.UNEXPECTED_ERROR: "error",
 }
 
 # Boolean columns where the semantic meaning of True/False depends on the
@@ -143,6 +166,33 @@ _KEY_KPI_LABELS = {
 
 _THIN_SIDE = Side(style="thin", color=COLOR_BORDER)
 _THIN_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
+
+# "Bob Date Reconciliation" sheet (read-only observation, see
+# bob_reconciliation_service.py). Masked email + application_eid only --
+# no candidate or HiBob names. "write_authorization" is always
+# WRITE_NOT_AUTHORIZED: *_UPDATE_REQUIRED here is a comparison result,
+# never a statement that a Benivo write is permitted.
+BOB_RECONCILIATION_COLUMNS = [
+    "application_eid",
+    "email_masked",
+    "benivo_assignment_id",
+    "case_created_at",
+    "match_status",
+    "bob_records_found",
+    "bob_records_without_valid_start",
+    "bob_stale_records_ignored",
+    "selected_hibob_id",
+    "selected_bob_start_date",
+    "selected_bob_last_working_day",
+    "benivo_start_date",
+    "benivo_end_date",
+    "start_comparison",
+    "end_comparison",
+    "result",
+    "error_reason",
+    "write_authorization",
+    "checked_at",
+]
 
 GO_LIVE_STATUS_COLUMNS = [
     "application_eid",
@@ -387,6 +437,83 @@ def _excel_safe(value: Any) -> Any:
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
+
+
+_BOB_DATE_PROBLEM_RESULTS = {rc.BOB_START_DATE_MISSING, rc.BOB_START_DATE_INVALID, rc.BOB_END_DATE_INVALID}
+_BENIVO_LOOKUP_FAILURE_RESULTS = {
+    rc.BENIVO_LOOKUP_FAILED,
+    rc.BENIVO_USER_NOT_FOUND,
+    rc.BENIVO_ASSIGNMENT_NOT_FOUND,
+    rc.BENIVO_ASSIGNMENT_AMBIGUOUS,
+    rc.BENIVO_START_DATE_MISSING,
+    rc.BENIVO_DATE_UNEXPECTED_FORMAT,
+}
+_OTHER_RECONCILIATION_FAILURE_RESULTS = {rc.MATCH_KEY_MISSING, rc.UNEXPECTED_ERROR}
+
+
+def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[str, Any]]:
+    return [
+        {
+            "application_eid": r.application_eid,
+            "email_masked": r.email_masked,
+            "benivo_assignment_id": r.benivo_assignment_id,
+            "case_created_at": _excel_safe(r.case_created_at),
+            "match_status": r.match_status,
+            "bob_records_found": r.bob_records_found,
+            "bob_records_without_valid_start": r.bob_records_without_valid_start,
+            "bob_stale_records_ignored": r.bob_stale_records_ignored,
+            "selected_hibob_id": r.selected_hibob_id,
+            "selected_bob_start_date": r.selected_bob_start_date,
+            "selected_bob_last_working_day": r.selected_bob_last_working_day,
+            "benivo_start_date": r.benivo_start_date,
+            "benivo_end_date": r.benivo_end_date,
+            "start_comparison": r.start_comparison,
+            "end_comparison": r.end_comparison,
+            "result": r.result,
+            "error_reason": r.error_reason,
+            "write_authorization": rc.WRITE_NOT_AUTHORIZED,
+            "checked_at": _excel_safe(r.checked_at),
+        }
+        for r in run.results
+    ]
+
+
+def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> List[Any]:
+    """Executive Summary section. None = the step did not run in this execution (report/post commands)."""
+    rows: List[Any] = [("HiBob Date Reconciliation (read-only)", SECTION_HEADER)]
+
+    if run is None:
+        rows.append(("Reconciliation Status", "N/A (not run this execution)"))
+        return rows
+
+    if run.status == rc.STEP_DISABLED:
+        rows.append(("Reconciliation Status", "Disabled (HIBOB_RECONCILIATION_GO_LIVE_AT not set)"))
+        return rows
+
+    rows.append(("Reconciliation Status", run.status if not run.error else f"{run.status} -- {run.error}"))
+    rows.append(("Reconciliation Go-Live", _excel_safe(run.go_live_at) if run.go_live_at else "N/A"))
+
+    counts: Dict[str, int] = {}
+    for r in run.results:
+        counts[r.result] = counts.get(r.result, 0) + 1
+
+    def count_of(*codes: str) -> int:
+        return sum(counts.get(code, 0) for code in codes)
+
+    total = len(run.results)
+    rows.extend([
+        ("Cases In Reconciliation Scope", total),
+        ("No Change", _count_with_pct(count_of(rc.NO_CHANGE), total)),
+        ("Start Update Required (NOT written)", _count_with_pct(count_of(rc.START_UPDATE_REQUIRED), total)),
+        ("End Update Required (NOT written)", _count_with_pct(count_of(rc.END_UPDATE_REQUIRED), total)),
+        ("Both Updates Required (NOT written)", _count_with_pct(count_of(rc.BOTH_UPDATE_REQUIRED), total)),
+        ("Bob Profile Not Found", _count_with_pct(count_of(rc.BOB_PROFILE_NOT_FOUND), total)),
+        ("Bob Date Missing/Invalid", _count_with_pct(count_of(*_BOB_DATE_PROBLEM_RESULTS), total)),
+        ("Ambiguous Bob Match", _count_with_pct(count_of(rc.MATCH_AMBIGUOUS), total)),
+        ("Benivo Lookup Failures", _count_with_pct(count_of(*_BENIVO_LOOKUP_FAILURE_RESULTS), total)),
+        ("Other Reconciliation Failures", _count_with_pct(count_of(*_OTHER_RECONCILIATION_FAILURE_RESULTS), total)),
+    ])
+    return rows
 
 
 def _candidate_name(candidate: Dict[str, Any]) -> Optional[str]:
@@ -1007,7 +1134,18 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "actually happened this run, read from the permanent audit log. Pending Office Mapping / Pending "
             "Recruiter Review / Excluded - Benivo Scope / Country Data Warnings: exception lists needing "
             "attention (only appear when non-empty). Go-Live Status: where each candidate sits relative to the "
-            "production go-live cutover.",
+            "production go-live cutover. Bob Date Reconciliation: read-only comparison of HiBob Start Date "
+            "and Last Working Day against Benivo (only present when that step ran).",
+        ),
+        (
+            "Bob Date Reconciliation (read-only)",
+            "For Benivo cases created by this automation at or after the reconciliation go-live, the person's "
+            "current HiBob profiles are found by exact email and the one with the LATEST Start Date is selected. "
+            "Its Start Date and its own Last Working Day are compared with the live Benivo assignment Start and "
+            "End Date. NOTHING is written to Benivo or HiBob: START/END/BOTH_UPDATE_REQUIRED only mean the dates "
+            "differ. A missing HiBob Last Working Day never means \"clear the Benivo End Date\" "
+            "(NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (profiles tied on the latest Start Date "
+            "but disagreeing on Last Working Day) are skipped and re-checked on the next run.",
         ),
         (
             "Statuses",
@@ -1137,8 +1275,15 @@ def generate_reports(
     posting_limit: int,
     run_id: str,
     sync_metrics: Optional[Dict[str, Any]] = None,
+    bob_reconciliation: Optional[rc.BobReconciliationRun] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """
+    bob_reconciliation is the read-only HiBob date-reconciliation step's
+    in-memory outcome for THIS execution (only "app.main run" produces one
+    -- there is deliberately no persisted reconciliation audit yet, since
+    nothing is written). None/DISABLED adds only a one-line Executive
+    Summary status and no sheet, so every existing sheet is unchanged.
+
     Build the operational Excel report from the current synchronized/classified
     data plus this run's selection. Must be called AFTER
     select_postable_candidates()/post_candidates() so selected_for_current_run
@@ -1444,6 +1589,7 @@ def generate_reports(
         (GO_LIVE_AUTOMATICALLY_ELIGIBLE, _count_with_pct(go_live_auto_eligible_count, len(mobility_candidates))),
         (GO_LIVE_ALREADY_POSTED, _count_with_pct(go_live_already_posted_count, len(mobility_candidates))),
     ]
+    summary_rows.extend(_bob_reconciliation_summary_rows(bob_reconciliation))
 
     wb = Workbook()
 
@@ -1500,6 +1646,22 @@ def generate_reports(
     _write_table_sheet(
         wb.create_sheet("Go-Live Status"), go_live_status_rows, columns=GO_LIVE_STATUS_COLUMNS, banner_text=banner_text
     )
+
+    # Only when the reconciliation step actually ran (enabled, completed or
+    # failed) -- a disabled/not-run step adds no sheet.
+    if bob_reconciliation is not None and bob_reconciliation.status != rc.STEP_DISABLED:
+        if bob_reconciliation.status == rc.STEP_COMPLETED:
+            bob_empty_note = "No Benivo cases created at/after the reconciliation go-live yet."
+        else:
+            bob_empty_note = f"Reconciliation step did not complete ({bob_reconciliation.status}); see the Executive Summary."
+
+        _write_table_sheet(
+            wb.create_sheet("Bob Date Reconciliation"),
+            _build_bob_reconciliation_rows(bob_reconciliation),
+            empty_note=bob_empty_note,
+            columns=BOB_RECONCILIATION_COLUMNS,
+            banner_text=banner_text,
+        )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_path = _report_dir() / f"{REPORT_FILENAME_PREFIX}_{timestamp}.xlsx"

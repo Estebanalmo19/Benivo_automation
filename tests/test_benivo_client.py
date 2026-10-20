@@ -146,3 +146,69 @@ def test_update_case_reports_failure_on_500_with_empty_body():
     assert result["raw_response"] == {}
     assert result["error"] is not None
     mock_response.json.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# get_user_assignments() -- read-only full-assignment lookup used by the
+# HiBob date reconciliation (find_user_by_email() is untouched).
+# ---------------------------------------------------------------------------
+
+def test_get_user_assignments_returns_full_assignment_list():
+    mock_response = MagicMock(status_code=200, content=b"{}")
+    mock_response.json.return_value = {
+        "hasError": False,
+        "data": {
+            "user": {"email": "jane@example.com"},
+            "assignments": [
+                {"assignmentId": 1, "startDateOfAssignment": "2026-08-14T00:00:00+00:00"},
+                {"assignmentId": 2, "startDateOfAssignment": "2026-11-23", "endDateOfAssignment": None},
+                "not-a-dict",
+            ],
+        },
+    }
+
+    with patch("app.clients.benivo_client.requests.post", return_value=mock_response) as mock_post, \
+         patch("app.clients.benivo_client.requests.patch") as mock_patch:
+        result = benivo_client.get_user_assignments("fake-token", "jane@example.com")
+
+    assert result["success"] is True
+    assert result["user_email"] == "jane@example.com"
+    assert [a["assignmentId"] for a in result["assignments"]] == [1, 2]
+    assert mock_post.call_args.kwargs["json"] == {"email": "jane@example.com"}
+    assert mock_post.call_args[0][0] == benivo_client.USER_ASSIGNMENT_URL
+    mock_patch.assert_not_called()
+
+
+def test_get_user_assignments_non_200_reports_error_without_raw_body():
+    mock_response = MagicMock(status_code=500, content=b"{}")
+    mock_response.json.return_value = {"hasError": True, "message": {"description": "Unexpected internal server error."}, "data": {"user": {"email": "jane@example.com"}}}
+
+    with patch("app.clients.benivo_client.requests.post", return_value=mock_response):
+        result = benivo_client.get_user_assignments("fake-token", "jane@example.com")
+
+    assert result["success"] is False
+    assert result["error"] == "HTTP 500: Unexpected internal server error."
+    assert "jane@example.com" not in result["error"]
+    assert "fake-token" not in result["error"]
+
+
+def test_get_user_assignments_has_error_on_200_is_failure():
+    mock_response = MagicMock(status_code=200, content=b"{}")
+    mock_response.json.return_value = {"hasError": True, "message": "User not found"}
+
+    with patch("app.clients.benivo_client.requests.post", return_value=mock_response):
+        result = benivo_client.get_user_assignments("fake-token", "jane@example.com")
+
+    assert result["success"] is False and result["assignments"] == []
+    assert result["error"] == "HTTP 200: User not found"
+
+
+def test_get_user_assignments_invalid_json_is_failure():
+    mock_response = MagicMock(status_code=200, content=b"<html>")
+    mock_response.json.side_effect = ValueError("no json")
+
+    with patch("app.clients.benivo_client.requests.post", return_value=mock_response):
+        result = benivo_client.get_user_assignments("fake-token", "jane@example.com")
+
+    assert result["success"] is False
+    assert "not valid JSON" in result["error"]

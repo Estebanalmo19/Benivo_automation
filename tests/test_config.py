@@ -86,3 +86,37 @@ def test_go_live_at_raises_on_malformed_value(monkeypatch):
         config.go_live_at()
 
 
+
+
+# --- HIBOB_RECONCILIATION_GO_LIVE_AT ------------------------------------------
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_hibob_reconciliation_go_live_at_unset_or_blank_is_disabled(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("HIBOB_RECONCILIATION_GO_LIVE_AT", raising=False)
+    else:
+        monkeypatch.setenv("HIBOB_RECONCILIATION_GO_LIVE_AT", value)
+    assert config.hibob_reconciliation_go_live_at() is None
+
+
+def test_hibob_reconciliation_go_live_at_parses_z_and_offset(monkeypatch):
+    monkeypatch.setenv("HIBOB_RECONCILIATION_GO_LIVE_AT", "2026-11-01T00:00:00Z")
+    result = config.hibob_reconciliation_go_live_at()
+    assert (result.year, result.month, result.day) == (2026, 11, 1) and result.utcoffset().total_seconds() == 0
+
+    monkeypatch.setenv("HIBOB_RECONCILIATION_GO_LIVE_AT", "2026-11-01T00:00:00+01:00")
+    assert config.hibob_reconciliation_go_live_at().utcoffset().total_seconds() == 3600
+
+
+@pytest.mark.parametrize("value", ["not-a-date", "2026-11-01T00:00:00"])
+def test_hibob_reconciliation_go_live_at_rejects_malformed_or_naive(monkeypatch, value):
+    monkeypatch.setenv("HIBOB_RECONCILIATION_GO_LIVE_AT", value)
+    with pytest.raises(ValueError):
+        config.hibob_reconciliation_go_live_at()
+
+
+def test_hibob_reconciliation_go_live_is_independent_of_posting_go_live(monkeypatch):
+    monkeypatch.setenv("BENIVO_GO_LIVE_AT", "2026-09-01T00:00:00Z")
+    monkeypatch.delenv("HIBOB_RECONCILIATION_GO_LIVE_AT", raising=False)
+    assert config.hibob_reconciliation_go_live_at() is None
+    assert config.go_live_at() is not None

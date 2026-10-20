@@ -8,7 +8,10 @@ Usage:
     python -m app.main post --no-report-delivery
                                    -- same posting behavior; the local Excel report is still generated,
                                       but the Power Automate delivery attempt is skipped for this run only
-    python -m app.main run        -- the full scheduled sequence: sync -> classify -> post -> report
+    python -m app.main run        -- the full scheduled sequence: sync -> classify -> post ->
+                                      HiBob date reconciliation (read-only observation;
+                                      disabled unless HIBOB_RECONCILIATION_GO_LIVE_AT is set)
+                                      -> report
 
 "run" is what a cron/systemd timer on the VM should call. The last two
 steps of "post"/"run" (post_log write + candidate status update) only
@@ -26,7 +29,9 @@ from typing import Any, Dict, List, Optional
 
 from app import config
 from app.logging_config import configure_logging
+from app.models.bob_reconciliation import STEP_FAILED, BobReconciliationRun
 from app.services import (
+    bob_reconciliation_service,
     classification_service,
     posting_service,
     report_delivery_service,
@@ -90,6 +95,25 @@ def _select_and_post(run_id: str, force_dry_run: Optional[bool] = None):
     return candidates, results, dry_run, posting_limit
 
 
+def _run_bob_reconciliation() -> BobReconciliationRun:
+    """
+    Read-only HiBob -> Benivo Start/End Date comparison (see
+    bob_reconciliation_service.py). Runs after posting so a case created in
+    this same run is compared immediately. Independent of BENIVO_DRY_RUN,
+    which governs writes -- this step has none; it is opted into only by
+    HIBOB_RECONCILIATION_GO_LIVE_AT. A failure here -- malformed
+    HIBOB_RECONCILIATION_GO_LIVE_AT, cohort query, HiBob source, anything
+    unexpected -- is logged and reported as a FAILED step; it never raises,
+    so it can never affect what sync/classify/post already did, nor stop
+    the report from being generated and delivered.
+    """
+    try:
+        return bob_reconciliation_service.reconcile_bob_dates()
+    except Exception as exc:
+        logger.exception("HiBob date reconciliation step failed; continuing to report.")
+        return BobReconciliationRun(status=STEP_FAILED, error=f"{type(exc).__name__}: {str(exc)[:150]}")
+
+
 def _generate_and_deliver_report(
     candidates: List[Dict[str, Any]],
     dry_run: bool,
@@ -97,6 +121,7 @@ def _generate_and_deliver_report(
     run_id: str,
     sync_metrics: Optional[Dict[str, Any]] = None,
     deliver: bool = True,
+    bob_reconciliation: Optional[BobReconciliationRun] = None,
 ):
     """
     The single orchestration boundary for "generate a report, then attempt
@@ -120,7 +145,7 @@ def _generate_and_deliver_report(
     exactly as always and still makes its own decision from that setting.
     """
     report_path, report_metrics = reporting_service.generate_reports(
-        candidates, dry_run, posting_limit, run_id=run_id, sync_metrics=sync_metrics
+        candidates, dry_run, posting_limit, run_id=run_id, sync_metrics=sync_metrics, bob_reconciliation=bob_reconciliation
     )
     logger.info("Report generated: %s", report_path)
 
@@ -185,7 +210,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     candidates, _results, dry_run, posting_limit = _select_and_post(run_id)
-    _generate_and_deliver_report(candidates, dry_run, posting_limit, run_id, sync_metrics=sync_metrics)
+    bob_reconciliation = _run_bob_reconciliation()
+    _generate_and_deliver_report(
+        candidates, dry_run, posting_limit, run_id, sync_metrics=sync_metrics, bob_reconciliation=bob_reconciliation
+    )
     return 0
 
 

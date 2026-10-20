@@ -208,3 +208,144 @@ def test_generate_and_deliver_report_deliver_default_true_unchanged():
         app_main._generate_and_deliver_report([{"application_eid": "APP-1"}], dry_run=True, posting_limit=1, run_id="run-1")
 
     mock_deliver.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# HiBob date reconciliation (read-only): sync -> classify -> post ->
+# reconcile -> report. Never able to fail or alter the rest of the run.
+# ---------------------------------------------------------------------------
+
+from unittest.mock import MagicMock  # noqa: E402
+
+from app.models import bob_reconciliation as rc  # noqa: E402
+
+
+def _run_patches(manager, dry_run=True, reconcile=None):
+    reconcile = reconcile or MagicMock(return_value=rc.BobReconciliationRun(status=rc.STEP_COMPLETED))
+    manager.attach_mock(reconcile, "reconcile")
+    return [
+        patch("app.main.config.validate"),
+        patch("app.main.synchronization_service.sync_candidates", return_value={}),
+        patch("app.main.classification_service.classify_candidates"),
+        patch("app.main.posting_service.is_dry_run", return_value=dry_run),
+        patch("app.main.posting_service._get_max_candidates", return_value=1),
+        patch("app.main.posting_service.select_postable_candidates", return_value=[{"application_eid": "NEW-1"}]),
+        patch("app.main.posting_service.post_candidates", side_effect=lambda *a, **k: (manager.post(), [{"outcome": "success"}])[1]),
+        patch("app.main.posting_service.record_post_result"),
+        patch("app.main.bob_reconciliation_service.reconcile_bob_dates", reconcile),
+        patch(
+            "app.main.reporting_service.generate_reports",
+            side_effect=lambda *a, **k: (manager.report(**k), ("report.xlsx", {}))[1],
+        ),
+        patch("app.main.report_delivery_service.deliver_report", side_effect=lambda *a, **k: manager.deliver()),
+    ]
+
+
+def _start(patches):
+    for p in patches:
+        p.start()
+
+
+def _stop(patches):
+    for p in reversed(patches):
+        p.stop()
+
+
+def test_run_reconciles_after_posting_and_before_report():
+    manager = MagicMock()
+    expected_run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED)
+    patches = _run_patches(manager, reconcile=MagicMock(return_value=expected_run))
+    _start(patches)
+    try:
+        exit_code = app_main.main(["run"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+    order = [c[0] for c in manager.mock_calls]
+    assert order.index("post") < order.index("reconcile") < order.index("report") < order.index("deliver")
+    report_kwargs = [c for c in manager.mock_calls if c[0] == "report"][0].kwargs
+    assert report_kwargs["bob_reconciliation"] is expected_run
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_run_reconciliation_is_read_only_observation_independent_of_dry_run(dry_run):
+    manager = MagicMock()
+    reconcile = MagicMock(return_value=rc.BobReconciliationRun(status=rc.STEP_DISABLED))
+    patches = _run_patches(manager, dry_run=dry_run, reconcile=reconcile)
+    _start(patches)
+    try:
+        app_main.main(["run"])
+    finally:
+        _stop(patches)
+
+    reconcile.assert_called_once_with()  # no dry-run switch: the step never writes
+
+
+def test_run_reconciliation_failure_still_reports_and_delivers():
+    manager = MagicMock()
+    reconcile = MagicMock(side_effect=RuntimeError("hibob database unreachable"))
+    patches = _run_patches(manager, dry_run=False, reconcile=reconcile)
+    _start(patches)
+    try:
+        exit_code = app_main.main(["run"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+    report_call = [c for c in manager.mock_calls if c[0] == "report"][0]
+    assert report_call.kwargs["bob_reconciliation"].status == rc.STEP_FAILED
+    assert "hibob database unreachable" in report_call.kwargs["bob_reconciliation"].error
+    assert "deliver" in [c[0] for c in manager.mock_calls]
+    assert "post" in [c[0] for c in manager.mock_calls]  # posting already happened, untouched
+
+
+def test_run_bob_reconciliation_never_raises_on_malformed_go_live():
+    with patch("app.main.bob_reconciliation_service.config.hibob_reconciliation_go_live_at", side_effect=ValueError("bad value")):
+        run = app_main._run_bob_reconciliation()
+
+    assert run.status == rc.STEP_FAILED
+    assert "ValueError" in run.error
+
+
+def test_post_and_report_commands_do_not_run_reconciliation():
+    common = [
+        patch("app.main.config.validate"),
+        patch("app.main.posting_service.is_dry_run", return_value=True),
+        patch("app.main.posting_service._get_max_candidates", return_value=1),
+        patch("app.main.posting_service.select_postable_candidates", return_value=[]),
+        patch("app.main.posting_service.post_candidates", return_value=[]),
+        patch("app.main.reporting_service.generate_reports", return_value=("report.xlsx", {})),
+        patch("app.main.report_delivery_service.deliver_report"),
+    ]
+    _start(common)
+    try:
+        with patch("app.main.bob_reconciliation_service.reconcile_bob_dates") as mock_reconcile:
+            app_main.main(["post"])
+            app_main.main(["report"])
+    finally:
+        _stop(common)
+
+    mock_reconcile.assert_not_called()
+
+
+def test_run_with_reconciliation_disabled_by_default_makes_no_hibob_or_benivo_lookup(monkeypatch):
+    monkeypatch.delenv("HIBOB_RECONCILIATION_GO_LIVE_AT", raising=False)
+    manager = MagicMock()
+    patches = _run_patches(manager)
+    patches[8] = patch("app.main.bob_reconciliation_service.reconcile_bob_dates", wraps=app_main.bob_reconciliation_service.reconcile_bob_dates)
+    _start(patches)
+    try:
+        with patch("app.services.bob_reconciliation_service.reconciliation_repository.get_reconciliation_cohort") as mock_cohort, \
+             patch("app.services.bob_reconciliation_service.hibob_repository.get_profiles_by_emails") as mock_hibob, \
+             patch("app.services.bob_reconciliation_service.benivo_client.get_user_assignments") as mock_lookup:
+            exit_code = app_main.main(["run"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+    mock_cohort.assert_not_called()
+    mock_hibob.assert_not_called()
+    mock_lookup.assert_not_called()
+    report_call = [c for c in manager.mock_calls if c[0] == "report"][0]
+    assert report_call.kwargs["bob_reconciliation"].status == rc.STEP_DISABLED

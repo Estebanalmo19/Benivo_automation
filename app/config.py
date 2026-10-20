@@ -144,6 +144,36 @@ def go_live_at() -> Optional[datetime]:
     return datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
 
 
+def hibob_reconciliation_go_live_at() -> Optional[datetime]:
+    """
+    HiBob -> Benivo date-reconciliation activation boundary, ISO 8601 (e.g.
+    "2026-11-01T00:00:00Z"). Unset by default -- while unset, the
+    reconciliation step does not run at all (no cohort query, no HiBob
+    read, no Benivo lookup): today's exact behavior. Once set, ONLY cases
+    whose CREATE_USER/SUCCESS post_log row has posted_at >= this timestamp
+    are ever considered -- historical cases are never reconciled. See
+    app/services/bob_reconciliation_service.py.
+
+    Deliberately independent of BENIVO_GO_LIVE_AT (posting cutover): the
+    two features activate at different moments. A timezone-less value is
+    rejected rather than guessed. A malformed value raises ValueError,
+    which app.main's reconciliation boundary reports as a failed
+    reconciliation step -- it never disables the gate silently and never
+    affects sync/classify/post/report.
+    """
+    raw = os.getenv("HIBOB_RECONCILIATION_GO_LIVE_AT")
+
+    if not raw or not raw.strip():
+        return None
+
+    value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+
+    if value.tzinfo is None:
+        raise ValueError("HIBOB_RECONCILIATION_GO_LIVE_AT must include a timezone (e.g. a trailing 'Z').")
+
+    return value
+
+
 def legacy_max_candidates(default: int = 1) -> int:
     """Fallback default for candidate_repository.get_ready_candidates() when no explicit limit is passed."""
     return env_positive_int("MAX_CANDIDATES", default=default)

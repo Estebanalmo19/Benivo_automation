@@ -1133,3 +1133,161 @@ def test_generate_reports_agency_sourced_metric_and_ready_to_post_column(tmp_pat
     rows_by_eid = {row[0]: row for row in wb["Ready To Post"].iter_rows(min_row=3, values_only=True)}
     assert rows_by_eid["READY-AGENCY"][agency_col] == "Randstad Romania"
     assert rows_by_eid["READY-DIRECT"][agency_col] is None
+
+
+# ---------------------------------------------------------------------------
+# HiBob date reconciliation (read-only observation) -- report section/sheet
+# ---------------------------------------------------------------------------
+
+from app.models import bob_reconciliation as rc  # noqa: E402
+
+_BOB_GO_LIVE = datetime.datetime(2026, 11, 1, tzinfo=datetime.timezone.utc)
+
+
+def _bob_result(eid, result, **extra):
+    values = dict(
+        application_eid=eid,
+        benivo_assignment_id=100,
+        email_masked="j***@example.com",
+        match_status=rc.MATCH_SELECTED,
+        bob_records_found=1,
+        selected_hibob_id="3000000000000000001",
+        selected_bob_start_date="2026-11-23",
+        selected_bob_last_working_day=None,
+        benivo_start_date="2026-11-02",
+        start_comparison=rc.COMPARISON_DIFFERENT,
+        end_comparison=rc.COMPARISON_SAME,
+        result=result,
+        checked_at=datetime.datetime(2026, 11, 2, 8, tzinfo=datetime.timezone.utc),
+    )
+    values.update(extra)
+    return rc.BobReconciliationResult(**values)
+
+
+def _summary(report_path):
+    wb = load_workbook(report_path)
+    return wb, {row[0].value: row[1].value for row in wb["Executive Summary"].iter_rows(min_row=2) if row[0].value}
+
+
+def test_report_without_reconciliation_step_has_no_bob_sheet(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+
+    report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1")
+
+    wb, summary = _summary(report_path)
+    assert "Bob Date Reconciliation" not in wb.sheetnames
+    assert summary["Reconciliation Status"] == "N/A (not run this execution)"
+
+
+def test_report_disabled_reconciliation_has_status_only(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+
+    report_path, _ = reporting.generate_reports(
+        selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1",
+        bob_reconciliation=rc.BobReconciliationRun(status=rc.STEP_DISABLED),
+    )
+
+    wb, summary = _summary(report_path)
+    assert "Bob Date Reconciliation" not in wb.sheetnames
+    assert summary["Reconciliation Status"] == "Disabled (HIBOB_RECONCILIATION_GO_LIVE_AT not set)"
+    assert "Cases In Reconciliation Scope" not in summary
+
+
+def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+    run = rc.BobReconciliationRun(
+        status=rc.STEP_COMPLETED,
+        go_live_at=_BOB_GO_LIVE,
+        results=[
+            _bob_result("A", rc.START_UPDATE_REQUIRED),
+            _bob_result("B", rc.NO_CHANGE, benivo_start_date="2026-11-23", start_comparison=rc.COMPARISON_SAME),
+            _bob_result("C", rc.END_UPDATE_REQUIRED, selected_bob_last_working_day="2027-06-30", end_comparison=rc.COMPARISON_DIFFERENT),
+            _bob_result("D", rc.BOTH_UPDATE_REQUIRED, bob_records_found=2, end_comparison=rc.COMPARISON_DIFFERENT),
+            _bob_result("E", rc.BOB_PROFILE_NOT_FOUND, match_status=rc.BOB_PROFILE_NOT_FOUND, bob_records_found=0, selected_hibob_id=None, selected_bob_start_date=None),
+            _bob_result("F", rc.MATCH_AMBIGUOUS, match_status=rc.MATCH_AMBIGUOUS, bob_records_found=2),
+            _bob_result("G", rc.BOB_START_DATE_MISSING, match_status=rc.BOB_START_DATE_MISSING),
+            _bob_result("H", rc.BOB_END_DATE_INVALID),
+            _bob_result("I", rc.BENIVO_LOOKUP_FAILED, error_reason="HTTP 503: unavailable"),
+            _bob_result("J", rc.BENIVO_DATE_UNEXPECTED_FORMAT),
+            _bob_result("K", rc.UNEXPECTED_ERROR),
+            _bob_result("L", rc.BENIVO_USER_NOT_FOUND),
+        ],
+    )
+
+    report_path, _ = reporting.generate_reports(
+        selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1", bob_reconciliation=run
+    )
+
+    wb, summary = _summary(report_path)
+    assert summary["Reconciliation Status"] == rc.STEP_COMPLETED
+    assert summary["Cases In Reconciliation Scope"] == 12
+    expected_counts = {
+        "No Change": 1,
+        "Start Update Required (NOT written)": 1,
+        "End Update Required (NOT written)": 1,
+        "Both Updates Required (NOT written)": 1,
+        "Bob Profile Not Found": 1,
+        "Bob Date Missing/Invalid": 2,
+        "Ambiguous Bob Match": 1,
+        "Benivo Lookup Failures": 3,
+        "Other Reconciliation Failures": 1,
+    }
+    for label, count in expected_counts.items():
+        assert summary[label].startswith(f"{count} "), label
+    for removed in ("Existing Employee Profile (skipped)", "Ambiguous / Unclassifiable (skipped)", "Benivo Lookup Skipped (Dry Run)"):
+        assert removed not in summary
+
+    ws = wb["Bob Date Reconciliation"]
+    header = [c.value for c in ws[2]]
+    assert header == reporting.BOB_RECONCILIATION_COLUMNS
+    rows = {row[0]: dict(zip(header, row)) for row in ws.iter_rows(min_row=3, values_only=True)}
+    assert rows["A"]["result"] == rc.START_UPDATE_REQUIRED and rows["A"]["start_comparison"] == rc.COMPARISON_DIFFERENT
+    assert rows["C"]["selected_bob_last_working_day"] == "2027-06-30"
+    assert rows["D"]["bob_records_found"] == 2
+    assert rows["I"]["error_reason"] == "HTTP 503: unavailable"
+    assert all(r["write_authorization"] == rc.WRITE_NOT_AUTHORIZED for r in rows.values())
+
+
+def test_report_bob_sheet_has_selection_columns_no_names_no_heuristics(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, results=[_bob_result("A", rc.NO_CHANGE)])
+
+    report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1", bob_reconciliation=run)
+
+    ws = load_workbook(report_path)["Bob Date Reconciliation"]
+    header = [c.value for c in ws[2]]
+    for column in ("match_status", "bob_records_found", "selected_bob_start_date", "selected_bob_last_working_day",
+                   "benivo_start_date", "benivo_end_date", "start_comparison", "end_comparison", "result", "write_authorization"):
+        assert column in header
+    assert not any("name" in column for column in header)
+    assert "email" not in header and "email_masked" in header
+    assert not any(h in header for h in ("profile_classification", "bob_lifecycle_status"))
+
+
+def test_report_empty_completed_reconciliation_shows_note(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+
+    report_path, _ = reporting.generate_reports(
+        selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1",
+        bob_reconciliation=rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE),
+    )
+
+    wb, summary = _summary(report_path)
+    assert summary["Cases In Reconciliation Scope"] == 0
+    assert wb["Bob Date Reconciliation"]["A2"].value == "No Benivo cases created at/after the reconciliation go-live yet."
+
+
+def test_report_failed_reconciliation_step_is_visible_and_other_sheets_intact(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+
+    report_path, metrics = reporting.generate_reports(
+        selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1",
+        bob_reconciliation=rc.BobReconciliationRun(status=rc.STEP_BOB_SOURCE_UNAVAILABLE, go_live_at=_BOB_GO_LIVE, error="OperationalError: timeout"),
+    )
+
+    wb, summary = _summary(report_path)
+    assert summary["Reconciliation Status"] == "BOB_SOURCE_UNAVAILABLE -- OperationalError: timeout"
+    assert "did not complete" in wb["Bob Date Reconciliation"]["A2"].value
+    for sheet in ("Instructions", "Executive Summary", "Ready To Post", "Posting Results", "Payload Preview", "Go-Live Status"):
+        assert sheet in wb.sheetnames
+    assert "bob" not in " ".join(metrics).lower()  # Power Automate summary metrics unchanged

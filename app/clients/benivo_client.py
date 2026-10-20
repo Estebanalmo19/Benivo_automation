@@ -1,4 +1,4 @@
-"""Raw Benivo API calls: authentication, reference data, user lookup, user creation.
+"""Raw Benivo API calls: authentication, reference data, user/assignment lookup, user creation, Case PATCH.
 
 No business logic here (no office/policy resolution, no candidate selection)
 -- see app/services for that. Generalized from the original
@@ -110,6 +110,60 @@ def find_user_by_email(access_token: str, email: str) -> Dict[str, Any]:
         "benivo_assignment_id": benivo_assignment_id,
         "raw_response": body,
     }
+
+
+def get_user_assignments(access_token: str, email: str) -> Dict[str, Any]:
+    """
+    Read-only: the same user-lookup endpoint find_user_by_email() uses
+    (POST-shaped, but a lookup -- it creates/changes nothing), returning the
+    FULL assignments list instead of only assignments[0]. Used by
+    bob_reconciliation_service to read the live startDateOfAssignment/
+    endDateOfAssignment of a specific case. find_user_by_email() is
+    deliberately left untouched so posting behavior cannot change.
+
+    error never contains the access token. It carries the HTTP status and
+    Benivo's own error description only -- not the raw body, which may
+    contain personal data.
+    """
+    response = requests.post(
+        USER_ASSIGNMENT_URL,
+        headers=_get_headers(access_token),
+        json={"email": email},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+
+    result: Dict[str, Any] = {
+        "success": False,
+        "status_code": response.status_code,
+        "user_email": None,
+        "assignments": [],
+        "error": None,
+    }
+
+    try:
+        body = response.json() if response.content else {}
+    except ValueError:
+        result["error"] = f"HTTP {response.status_code}: response body is not valid JSON."
+        return result
+
+    if not isinstance(body, dict):
+        result["error"] = f"HTTP {response.status_code}: unexpected response shape."
+        return result
+
+    if response.status_code != 200 or body.get("hasError") is True:
+        message = body.get("message")
+        description = message.get("description") if isinstance(message, dict) else message
+        result["error"] = f"HTTP {response.status_code}: {str(description)[:200] if description else 'lookup failed'}"
+        return result
+
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    assignments = data.get("assignments")
+
+    result["user_email"] = user.get("email")
+    result["assignments"] = [a for a in assignments if isinstance(a, dict)] if isinstance(assignments, list) else []
+    result["success"] = True
+    return result
 
 
 def create_user(access_token: str, payload: Dict[str, Any]) -> Dict[str, Any]:
