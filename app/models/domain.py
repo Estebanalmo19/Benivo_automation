@@ -78,6 +78,18 @@ ACTION_CREATE_USER = "CREATE_USER"
 # the create-user outcome.
 ACTION_UPDATE_CASE = "UPDATE_CASE"
 
+# HiBob-driven Case date PATCH (PATCH /clients/v1/Case, startDateOfAssignment
+# / endDateOfAssignment only) -- see app/services/bob_reconciliation_service.py.
+# Unlike CREATE_USER/UPDATE_CASE it is NOT one-shot: Bob dates can change
+# many times over a case's life, and every successful PATCH is its own
+# audit row. migrations/0011 excludes it from the terminal-status unique
+# index; it is also excluded from the Posting Results sheet
+# (POSTING_RESULT_ACTIONS) because it is not a candidate posting.
+ACTION_UPDATE_BOB_DATES = "UPDATE_BOB_DATES"
+
+# The candidate-posting actions shown in the "Posting Results" report sheet.
+POSTING_RESULT_ACTIONS = (ACTION_CREATE_USER, ACTION_UPDATE_CASE)
+
 # --- Benivo Population ---------------------------------------------------------
 # Confirmed with Mobility 2026-09-02, replacing the retired is_vip-only
 # Basic/VIP -> Tier 1/Tier 2 "policy" scheme (see app/services/

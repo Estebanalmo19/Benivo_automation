@@ -998,6 +998,22 @@ def test_generate_reports_payload_preview_shows_home_country_source_and_uses_fal
     assert row["missing_home_country"] is False
 
 
+def test_posting_results_never_shows_update_bob_dates_audit_rows(tmp_path, monkeypatch):
+    population = [_candidate("APP-1", benivo_status="POSTED", home_country="Serbia")]
+    post_log_rows = [
+        {"application_eid": "APP-1", "candidate_eid": "C-APP-1", "email": "APP-1@example.com", "action": "CREATE_USER",
+         "status": "SUCCESS", "benivo_user_id": 605114, "benivo_assignment_id": 1010696, "error_message": None, "posted_at": EXECUTION_TIMESTAMP},
+        {"application_eid": "APP-2", "candidate_eid": "C-APP-2", "email": "APP-2@example.com", "action": "UPDATE_BOB_DATES",
+         "status": "SUCCESS", "benivo_user_id": 605115, "benivo_assignment_id": 1010697, "error_message": None, "posted_at": EXECUTION_TIMESTAMP},
+    ]
+    _patch_common(monkeypatch, tmp_path, population, post_log_rows=post_log_rows)
+
+    report_path, metrics = reporting.generate_reports(selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1")
+
+    rows = list(load_workbook(report_path)["Posting Results"].iter_rows(min_row=3, values_only=True))
+    assert [row[1] for row in rows] == ["APP-1"]
+
+
 def test_generate_reports_posting_results_built_from_post_log_not_memory(tmp_path, monkeypatch):
     population = [_candidate("APP-1", benivo_status="POSTED", home_country="Serbia")]
     post_log_rows = [
@@ -1155,7 +1171,9 @@ def _bob_result(eid, result, **extra):
         selected_hibob_id="3000000000000000001",
         selected_bob_start_date="2026-11-23",
         selected_bob_last_working_day=None,
-        benivo_start_date="2026-11-02",
+        last_sent_start_date="2026-11-02",
+        last_sent_source_action="CREATE_USER",
+        last_sent_at=datetime.datetime(2026, 10, 2, 9, tzinfo=datetime.timezone.utc),
         start_comparison=rc.COMPARISON_DIFFERENT,
         end_comparison=rc.COMPARISON_SAME,
         result=result,
@@ -1199,19 +1217,20 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
     run = rc.BobReconciliationRun(
         status=rc.STEP_COMPLETED,
         go_live_at=_BOB_GO_LIVE,
+        write_mode=rc.WRITE_MODE_ENABLED,
         results=[
-            _bob_result("A", rc.START_UPDATE_REQUIRED),
-            _bob_result("B", rc.NO_CHANGE, benivo_start_date="2026-11-23", start_comparison=rc.COMPARISON_SAME),
+            _bob_result("A", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_SUCCESS, patch_fields="startDateOfAssignment", http_status_code=204),
+            _bob_result("B", rc.NO_CHANGE, last_sent_start_date="2026-11-23", start_comparison=rc.COMPARISON_SAME, write_status=rc.WRITE_NOT_REQUIRED),
             _bob_result("C", rc.END_UPDATE_REQUIRED, selected_bob_last_working_day="2027-06-30", end_comparison=rc.COMPARISON_DIFFERENT),
             _bob_result("D", rc.BOTH_UPDATE_REQUIRED, bob_records_found=2, end_comparison=rc.COMPARISON_DIFFERENT),
             _bob_result("E", rc.BOB_PROFILE_NOT_FOUND, match_status=rc.BOB_PROFILE_NOT_FOUND, bob_match_key=None, bob_records_found=0, selected_hibob_id=None, selected_bob_start_date=None),
             _bob_result("F", rc.MATCH_AMBIGUOUS, match_status=rc.MATCH_AMBIGUOUS, bob_match_key=None, bob_records_found=2, error_reason=rc.AMBIGUITY_CROSS_KEY_CONFLICT),
             _bob_result("G", rc.BOB_START_DATE_MISSING, match_status=rc.BOB_START_DATE_MISSING, bob_match_key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL),
             _bob_result("H", rc.BOB_END_DATE_INVALID),
-            _bob_result("I", rc.BENIVO_LOOKUP_FAILED, error_reason="HTTP 503: unavailable"),
-            _bob_result("J", rc.BENIVO_DATE_UNEXPECTED_FORMAT),
-            _bob_result("K", rc.UNEXPECTED_ERROR),
-            _bob_result("L", rc.BENIVO_USER_NOT_FOUND),
+            _bob_result("I", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_FAILED, http_status_code=400, write_error="HTTP 400: bad field"),
+            _bob_result("J", rc.LAST_SENT_STATE_INVALID, error_reason="No successful CREATE_USER audit row for this case.", write_status=rc.WRITE_BLOCKED),
+            _bob_result("K", rc.UNEXPECTED_ERROR, write_status=rc.WRITE_BLOCKED),
+            _bob_result("L", rc.END_UPDATE_REQUIRED, write_status=rc.WRITE_AUDIT_FAILED, http_status_code=204),
         ],
     )
 
@@ -1224,19 +1243,23 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
     assert summary["Cases In Reconciliation Scope"] == 12
     expected_counts = {
         "No Change": 1,
-        "Start Update Required (NOT written)": 1,
-        "End Update Required (NOT written)": 1,
-        "Both Updates Required (NOT written)": 1,
+        "Start Update Required": 2,
+        "End Update Required": 2,
+        "Both Updates Required": 1,
         "Bob Profile Not Found": 1,
         "Bob Date Missing/Invalid": 2,
         "Ambiguous Bob Match": 1,
-        "Benivo Lookup Failures": 3,
+        "Last Sent State Invalid": 1,
         "Other Reconciliation Failures": 1,
+        "Date PATCH Succeeded": 1,
+        "Date PATCH Failed": 2,
     }
     for label, count in expected_counts.items():
         assert summary[label].startswith(f"{count} "), label
-    for removed in ("Existing Employee Profile (skipped)", "Ambiguous / Unclassifiable (skipped)", "Benivo Lookup Skipped (Dry Run)"):
+    for removed in ("Existing Employee Profile (skipped)", "Ambiguous / Unclassifiable (skipped)", "Benivo Lookup Skipped (Dry Run)",
+                    "Benivo Lookup Failures", "Start Update Required (NOT written)"):
         assert removed not in summary
+    assert summary["Reconciliation Write Mode"].startswith("ENABLED")
 
     ws = wb["Bob Date Reconciliation"]
     header = [c.value for c in ws[2]]
@@ -1245,25 +1268,37 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
     assert rows["A"]["result"] == rc.START_UPDATE_REQUIRED and rows["A"]["start_comparison"] == rc.COMPARISON_DIFFERENT
     assert rows["C"]["selected_bob_last_working_day"] == "2027-06-30"
     assert rows["D"]["bob_records_found"] == 2
-    assert rows["I"]["error_reason"] == "HTTP 503: unavailable"
+    assert (rows["I"]["write_status"], rows["I"]["http_status_code"], rows["I"]["write_error"]) == (rc.WRITE_FAILED, 400, "HTTP 400: bad field")
+    assert (rows["A"]["write_status"], rows["A"]["patch_fields"], rows["A"]["http_status_code"]) == (rc.WRITE_SUCCESS, "startDateOfAssignment", 204)
+    assert rows["A"]["last_sent_start_date"] == "2026-11-02" and rows["A"]["last_sent_source_action"] == "CREATE_USER"
+    assert rows["L"]["write_status"] == rc.WRITE_AUDIT_FAILED
+    assert rows["J"]["error_reason"].startswith("No successful CREATE_USER")
+    assert all(r["write_enabled"] is True for r in rows.values())
     assert rows["A"]["bob_match_key"] == rc.BOB_MATCH_KEY_ROOT_EMAIL
     assert rows["G"]["bob_match_key"] == rc.BOB_MATCH_KEY_PRIVATE_EMAIL
     assert rows["E"]["bob_match_key"] is None  # blank when unresolved
     assert rows["F"]["bob_match_key"] is None and rows["F"]["error_reason"] == rc.AMBIGUITY_CROSS_KEY_CONFLICT
-    assert all(r["write_authorization"] == rc.WRITE_NOT_AUTHORIZED for r in rows.values())
 
 
 def test_report_bob_sheet_has_selection_columns_no_names_no_heuristics(tmp_path, monkeypatch):
     _patch_common(monkeypatch, tmp_path, _mock_population())
-    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, results=[_bob_result("A", rc.NO_CHANGE)])
+    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, write_mode=rc.WRITE_MODE_DISABLED,
+                                  results=[_bob_result("A", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_DISABLED, patch_fields="startDateOfAssignment")])
 
     report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1", bob_reconciliation=run)
 
     ws = load_workbook(report_path)["Bob Date Reconciliation"]
     header = [c.value for c in ws[2]]
     for column in ("match_status", "bob_match_key", "bob_records_found", "selected_bob_start_date", "selected_bob_last_working_day",
-                   "benivo_start_date", "benivo_end_date", "start_comparison", "end_comparison", "result", "write_authorization"):
+                   "last_sent_start_date", "last_sent_end_date", "last_sent_source_action", "last_sent_at",
+                   "start_comparison", "end_comparison", "result", "error_reason",
+                   "write_enabled", "write_status", "patch_fields", "http_status_code", "write_error"):
         assert column in header
+    # Values come from our audit history, not from Benivo: no "benivo_*_date"/"current" wording.
+    assert not any(h in header for h in ("benivo_start_date", "benivo_end_date", "write_authorization"))
+    assert not any("current" in h for h in header)
+    row = dict(zip(header, next(ws.iter_rows(min_row=3, values_only=True))))
+    assert (row["write_enabled"], row["write_status"], row["patch_fields"]) == (False, rc.WRITE_DISABLED, "startDateOfAssignment")
     assert not any("name" in column for column in header)
     assert "email" not in header and "email_masked" in header
     assert not any(h in header for h in ("profile_classification", "bob_lifecycle_status"))

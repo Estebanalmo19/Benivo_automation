@@ -1,10 +1,10 @@
-"""Read-only selection of the HiBob date-reconciliation cohort. No business rules here -- see app/services/bob_reconciliation_service.py."""
+"""Read-only selection of the HiBob date-reconciliation cohort and its sent-date history. No business rules here -- see app/services/bob_reconciliation_service.py."""
 
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List
 
 from app.clients.database_client import db_cursor
-from app.models.domain import ACTION_CREATE_USER, POSTED, SUCCESS
+from app.models.domain import ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, POSTED, SUCCESS
 
 # Prospective cohort only: a case participates iff OUR automation created it
 # (CREATE_USER/SUCCESS -- never ALREADY_EXISTS, a case we didn't create) at
@@ -44,3 +44,47 @@ def get_reconciliation_cohort(go_live_at: datetime) -> List[Dict[str, Any]]:
             {"action": ACTION_CREATE_USER, "status": SUCCESS, "go_live_at": go_live_at, "posted_status": POSTED},
         )
         return [dict(row) for row in cur.fetchall()]
+
+
+# Last-known-sent date state: every SUCCESSFUL date-carrying request this
+# automation sent for a case -- the CREATE_USER request (initial
+# startDateOfAssignment) and each UPDATE_BOB_DATES PATCH -- replayed by the
+# service in this exact order. posted_at is when the row was audited (NOW()
+# at insert); id breaks a theoretical tie deterministically. Only SUCCESS
+# rows: FAILED attempts never reached Benivo as far as we know and must
+# never advance the state. UPDATE_CASE is excluded: it never carries dates.
+DATE_HISTORY_SQL = """
+    SELECT application_eid,
+           action,
+           status,
+           request_payload,
+           posted_at,
+           id
+    FROM benivo.post_log
+    WHERE application_eid = ANY(%(application_eids)s)
+      AND action = ANY(%(actions)s)
+      AND status = %(status)s
+    ORDER BY application_eid, posted_at, id
+"""
+
+
+def get_successful_date_history(application_eids: Iterable[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """application_eid -> its successful CREATE_USER / UPDATE_BOB_DATES rows, oldest first. One batched query."""
+    eids = sorted({eid for eid in application_eids if eid})
+
+    if not eids:
+        return {}
+
+    with db_cursor() as cur:
+        cur.execute(
+            DATE_HISTORY_SQL,
+            {"application_eids": eids, "actions": [ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES], "status": SUCCESS},
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+
+    history: Dict[str, List[Dict[str, Any]]] = {}
+
+    for row in rows:
+        history.setdefault(row["application_eid"], []).append(row)
+
+    return history

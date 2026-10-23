@@ -174,6 +174,18 @@ def hibob_reconciliation_go_live_at() -> Optional[datetime]:
     return value
 
 
+def hibob_reconciliation_write_enabled() -> bool:
+    """
+    Reconciliation-specific Benivo write switch, default False. A real
+    HiBob-driven Case date PATCH needs ALL of: HIBOB_RECONCILIATION_GO_LIVE_AT
+    set, the case inside the prospective cohort, this flag true, AND
+    BENIVO_DRY_RUN false. BENIVO_DRY_RUN alone is deliberately not enough:
+    candidate posting already runs with it false, so it cannot be the only
+    guard on this separate write path. Only "true"/"1"/"yes" enable it.
+    """
+    return env_flag("HIBOB_RECONCILIATION_WRITE_ENABLED", default=False)
+
+
 def legacy_max_candidates(default: int = 1) -> int:
     """Fallback default for candidate_repository.get_ready_candidates() when no explicit limit is passed."""
     return env_positive_int("MAX_CANDIDATES", default=default)

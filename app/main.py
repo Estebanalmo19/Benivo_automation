@@ -9,8 +9,9 @@ Usage:
                                    -- same posting behavior; the local Excel report is still generated,
                                       but the Power Automate delivery attempt is skipped for this run only
     python -m app.main run        -- the full scheduled sequence: sync -> classify -> post ->
-                                      HiBob date reconciliation (read-only observation;
-                                      disabled unless HIBOB_RECONCILIATION_GO_LIVE_AT is set)
+                                      HiBob date reconciliation (disabled unless
+                                      HIBOB_RECONCILIATION_GO_LIVE_AT is set; Case date PATCH only
+                                      with HIBOB_RECONCILIATION_WRITE_ENABLED=true + BENIVO_DRY_RUN=false)
                                       -> report
 
 "run" is what a cron/systemd timer on the VM should call. The last two
@@ -95,20 +96,21 @@ def _select_and_post(run_id: str, force_dry_run: Optional[bool] = None):
     return candidates, results, dry_run, posting_limit
 
 
-def _run_bob_reconciliation() -> BobReconciliationRun:
+def _run_bob_reconciliation(run_id: str) -> BobReconciliationRun:
     """
-    Read-only HiBob -> Benivo Start/End Date comparison (see
+    HiBob -> Benivo Start/End Date reconciliation (see
     bob_reconciliation_service.py). Runs after posting so a case created in
-    this same run is compared immediately. Independent of BENIVO_DRY_RUN,
-    which governs writes -- this step has none; it is opted into only by
-    HIBOB_RECONCILIATION_GO_LIVE_AT. A failure here -- malformed
+    this same run is compared immediately. Opted into by
+    HIBOB_RECONCILIATION_GO_LIVE_AT; it only PATCHes Benivo when
+    HIBOB_RECONCILIATION_WRITE_ENABLED=true AND BENIVO_DRY_RUN=false, and
+    audits each PATCH under this run_id. A failure here -- malformed
     HIBOB_RECONCILIATION_GO_LIVE_AT, cohort query, HiBob source, anything
     unexpected -- is logged and reported as a FAILED step; it never raises,
     so it can never affect what sync/classify/post already did, nor stop
     the report from being generated and delivered.
     """
     try:
-        return bob_reconciliation_service.reconcile_bob_dates()
+        return bob_reconciliation_service.reconcile_bob_dates(run_id)
     except Exception as exc:
         logger.exception("HiBob date reconciliation step failed; continuing to report.")
         return BobReconciliationRun(status=STEP_FAILED, error=f"{type(exc).__name__}: {str(exc)[:150]}")
@@ -210,7 +212,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     candidates, _results, dry_run, posting_limit = _select_and_post(run_id)
-    bob_reconciliation = _run_bob_reconciliation()
+    bob_reconciliation = _run_bob_reconciliation(run_id)
     _generate_and_deliver_report(
         candidates, dry_run, posting_limit, run_id, sync_metrics=sync_metrics, bob_reconciliation=bob_reconciliation
     )

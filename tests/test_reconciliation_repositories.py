@@ -1,9 +1,10 @@
-"""Read-only cohort + HiBob repositories for the HiBob date reconciliation. db_cursor is always mocked."""
+"""Cohort, HiBob and sent-date-history repositories + the UPDATE_BOB_DATES audit/migration for the HiBob date reconciliation. db_cursor/transaction are always mocked."""
 
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from app.repositories import hibob_repository, reconciliation_repository
+from app.repositories import hibob_repository, post_log_repository, reconciliation_repository
 
 GO_LIVE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 
@@ -110,3 +111,88 @@ def test_hibob_unknown_freshness_fails_closed():
 def test_normalize_email():
     assert hibob_repository.normalize_email("  Jane@Example.COM ") == "jane@example.com"
     assert hibob_repository.normalize_email(None) == ""
+
+
+# ---------------------------------------------------------------------------
+# Last-known-sent history, audit insert, Posting Results scoping, migration 0011
+# ---------------------------------------------------------------------------
+
+def test_date_history_reads_only_successful_create_user_and_update_bob_dates_in_posted_at_order():
+    t0 = datetime(2026, 10, 2, tzinfo=timezone.utc)
+    rows = [
+        {"application_eid": "A", "action": "CREATE_USER", "status": "SUCCESS", "request_payload": {}, "posted_at": t0, "id": 1},
+        {"application_eid": "A", "action": "UPDATE_BOB_DATES", "status": "SUCCESS", "request_payload": {}, "posted_at": t0, "id": 2},
+        {"application_eid": "B", "action": "CREATE_USER", "status": "SUCCESS", "request_payload": {}, "posted_at": t0, "id": 3},
+    ]
+    context_manager, cursor = _fake_db_cursor(rows)
+
+    with patch("app.repositories.reconciliation_repository.db_cursor", return_value=context_manager):
+        history = reconciliation_repository.get_successful_date_history(["B", "A", None, "A"])
+
+    sql, params = cursor.execute.call_args[0]
+    assert params == {"application_eids": ["A", "B"], "actions": ["CREATE_USER", "UPDATE_BOB_DATES"], "status": "SUCCESS"}
+    assert "status = %(status)s" in sql and "action = ANY(%(actions)s)" in sql
+    assert "ORDER BY application_eid, posted_at, id" in sql and "created_at" not in sql
+    assert [r["id"] for r in history["A"]] == [1, 2] and len(history["B"]) == 1
+
+
+def test_date_history_skipped_for_no_eids():
+    with patch("app.repositories.reconciliation_repository.db_cursor") as mock_cursor:
+        assert reconciliation_repository.get_successful_date_history([]) == {}
+    mock_cursor.assert_not_called()
+
+
+def test_posting_results_query_is_scoped_to_candidate_posting_actions():
+    context_manager, cursor = _fake_db_cursor([])
+
+    with patch("app.repositories.post_log_repository.db_cursor", return_value=context_manager):
+        post_log_repository.get_post_log_rows_for_run("run-1")
+
+    sql, params = cursor.execute.call_args[0]
+    assert params == {"run_id": "run-1", "actions": ["CREATE_USER", "UPDATE_CASE"]}
+    assert "action = ANY(%(actions)s)" in sql
+    assert "UPDATE_BOB_DATES" not in params["actions"]
+
+
+def test_record_post_log_row_inserts_in_its_own_transaction():
+    context_manager, cursor = _fake_db_cursor()
+    row = {"run_id": "r", "application_eid": "A", "candidate_eid": None, "email": None, "action": "UPDATE_BOB_DATES",
+           "status": "SUCCESS", "is_vip": None, "policy_name": None, "policy_api_value": None, "benivo_user_id": "1",
+           "benivo_assignment_id": 2, "benivo_profile_url": None, "request_payload": {"findBy": {"caseId": 2}, "data": {}},
+           "response_payload": {}, "error_message": None, "http_status_code": 204}
+
+    with patch("app.repositories.post_log_repository.transaction", return_value=context_manager) as mock_transaction:
+        post_log_repository.record_post_log_row(row)
+
+    mock_transaction.assert_called_once_with()
+    sql, values = cursor.execute.call_args[0]
+    assert "INSERT INTO benivo.post_log" in sql and "UPDATE_BOB_DATES" in values and 204 in values
+
+
+def _migration_0011_sql():
+    path = Path(__file__).resolve().parent.parent / "migrations" / "0011_allow_repeated_update_bob_dates_success.sql"
+    code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines() if not line.strip().startswith("--"))
+    return " ".join(code.split())
+
+
+def test_migration_0011_is_the_next_in_sequence():
+    names = sorted(p.name for p in (Path(__file__).resolve().parent.parent / "migrations").glob("*.sql"))
+    assert names[-1] == "0011_allow_repeated_update_bob_dates_success.sql"
+    assert [n[:4] for n in names] == [f"{i:04d}" for i in range(1, len(names) + 1)]
+
+
+def test_migration_0011_allows_repeated_update_bob_dates_success():
+    sql = _migration_0011_sql()
+    assert "DROP INDEX IF EXISTS benivo.ux_benivo_post_terminal_application_action;" in sql
+    assert "AND action <> 'UPDATE_BOB_DATES'" in sql
+
+
+def test_migration_0011_keeps_every_other_action_one_shot():
+    sql = _migration_0011_sql()
+    assert ("CREATE UNIQUE INDEX IF NOT EXISTS ux_benivo_post_terminal_application_action "
+            "ON benivo.post_log (application_eid, action) WHERE status IN ('SUCCESS', 'ALREADY_EXISTS')") in sql
+    # Exclusion, never a whitelist: CREATE_USER, UPDATE_CASE and any future action stay protected.
+    for weakening in ("CREATE_USER", "UPDATE_CASE", "action IN", "action =", "'FAILED'"):
+        assert weakening not in sql, weakening
+    for forbidden in ("DELETE", "UPDATE benivo", "TRUNCATE", "ALTER TABLE"):
+        assert forbidden not in sql, forbidden

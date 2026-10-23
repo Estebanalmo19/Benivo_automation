@@ -269,7 +269,7 @@ def test_run_reconciles_after_posting_and_before_report():
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_run_reconciliation_is_read_only_observation_independent_of_dry_run(dry_run):
+def test_run_reconciliation_gets_the_run_id_and_no_dry_run_switch(dry_run):
     manager = MagicMock()
     reconcile = MagicMock(return_value=rc.BobReconciliationRun(status=rc.STEP_DISABLED))
     patches = _run_patches(manager, dry_run=dry_run, reconcile=reconcile)
@@ -279,7 +279,10 @@ def test_run_reconciliation_is_read_only_observation_independent_of_dry_run(dry_
     finally:
         _stop(patches)
 
-    reconcile.assert_called_once_with()  # no dry-run switch: the step never writes
+    # Its write gates are read by the service itself (HIBOB_RECONCILIATION_WRITE_ENABLED + BENIVO_DRY_RUN);
+    # app.main only passes the run_id that tags the UPDATE_BOB_DATES audit rows.
+    report_kwargs = [c for c in manager.mock_calls if c[0] == "report"][0].kwargs
+    reconcile.assert_called_once_with(report_kwargs["run_id"])
 
 
 def test_run_reconciliation_failure_still_reports_and_delivers():
@@ -302,7 +305,7 @@ def test_run_reconciliation_failure_still_reports_and_delivers():
 
 def test_run_bob_reconciliation_never_raises_on_malformed_go_live():
     with patch("app.main.bob_reconciliation_service.config.hibob_reconciliation_go_live_at", side_effect=ValueError("bad value")):
-        run = app_main._run_bob_reconciliation()
+        run = app_main._run_bob_reconciliation("run-1")
 
     assert run.status == rc.STEP_FAILED
     assert "ValueError" in run.error

@@ -4,8 +4,8 @@ from typing import Any, Dict, List, Optional, Set
 
 import psycopg2.extras
 
-from app.clients.database_client import db_cursor
-from app.models.domain import ACTION_CREATE_USER, TERMINAL_POST_LOG_STATUSES
+from app.clients.database_client import db_cursor, transaction
+from app.models.domain import ACTION_CREATE_USER, POSTING_RESULT_ACTIONS, TERMINAL_POST_LOG_STATUSES
 
 
 def get_terminal_post_log_application_eids() -> Set[str]:
@@ -30,24 +30,40 @@ def get_terminal_post_log_application_eids() -> Set[str]:
 
 def get_post_log_rows_for_run(run_id: str) -> List[Dict[str, Any]]:
     """
-    Every post_log row (both CREATE_USER and UPDATE_CASE) written during
-    one specific run -- the direct, durable source for the reporting
-    "Posting Results" sheet. Built straight from the audit trail, not from
-    any in-memory run-result list, so it can never diverge from what was
-    actually persisted. A dry run never writes rows under any run_id, so
-    this naturally returns [] for a dry-run report.
+    Every candidate-POSTING post_log row (CREATE_USER and UPDATE_CASE --
+    POSTING_RESULT_ACTIONS) written during one specific run -- the direct,
+    durable source for the reporting "Posting Results" sheet. Built straight
+    from the audit trail, not from any in-memory run-result list, so it can
+    never diverge from what was actually persisted. A dry run never writes
+    rows under any run_id, so this naturally returns [] for a dry-run report.
+
+    HiBob date-reconciliation audit rows (UPDATE_BOB_DATES) share the same
+    run_id but are NOT candidate postings, so they are filtered out here
+    and reported only on the Bob Date Reconciliation sheet.
     """
     query = """
         SELECT application_eid, candidate_eid, email, action, status,
                benivo_user_id, benivo_assignment_id, error_message, posted_at
         FROM benivo.post_log
         WHERE run_id = %(run_id)s
+          AND action = ANY(%(actions)s)
         ORDER BY application_eid, posted_at
     """
 
     with db_cursor() as cur:
-        cur.execute(query, {"run_id": run_id})
+        cur.execute(query, {"run_id": run_id, "actions": list(POSTING_RESULT_ACTIONS)})
         return [dict(row) for row in cur.fetchall()]
+
+
+def record_post_log_row(row: Dict[str, Any]) -> None:
+    """
+    One post_log row in its own transaction -- for audit rows that have no
+    accompanying candidate-status change (the HiBob date reconciliation's
+    UPDATE_BOB_DATES). Raises on any database error; the caller decides how
+    to surface it.
+    """
+    with transaction() as cur:
+        insert_post_log_row(cur, row)
 
 
 def insert_post_log_row(cur, row: Dict[str, Any]) -> None:

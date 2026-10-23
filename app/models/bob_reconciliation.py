@@ -1,21 +1,28 @@
 """HiBob -> Benivo date reconciliation: result codes and result containers.
 
-READ-ONLY FOUNDATION. No code path in this feature writes to Benivo or
-HiBob, and none writes benivo.post_log. The *_UPDATE_REQUIRED results mean
-only "the selected Bob date differs from the live Benivo value" -- they are
-NOT an authorization to write: the Benivo Case PATCH contract for
-assignment dates is still unconfirmed. See docs/PHASE1_ARCHITECTURE.md's
-HiBob Date Reconciliation section.
+Bob is the desired source for the Benivo Case Start/End Date. Each case is
+compared with the LAST dates this automation successfully SENT to Benivo
+(rebuilt from benivo.post_log) -- the Benivo read endpoint is unreliable and
+is not used, so manual edits made directly in Benivo are not observed.
 
-Confirmed business rules (Mihai, 2026-10-20):
+Comparison and write execution are separate concepts: `result` says how Bob
+differs from what we last sent (NO_CHANGE / *_UPDATE_REQUIRED / a fail-closed
+code); `write_status` says what happened about it (NOT_REQUIRED, BLOCKED,
+DISABLED, DRY_RUN, SUCCESS, FAILED, AUDIT_FAILED). A PATCH is only ever sent
+when every write gate is open -- see bob_reconciliation_service.py and
+docs/PHASE1_ARCHITECTURE.md's HiBob Date Reconciliation section.
+
+Confirmed business rules (Mihai, 2026-10-20; Stefania 2026-10-23):
   - Identity: exact root email, else (only when no root match) exact
     private email; more than one distinct current profile, or a root match
     contradicted by another profile's private email -> MATCH_AMBIGUOUS.
   - Start Date = the LATEST valid HiBob work.startDate among the rows of
     the identified person (no new-hire / internal-mover distinction; an
-    old start predating the Benivo case is valid).
+    old start predating the Benivo case is valid). work.startDate moves on
+    a relocation/transfer; work.originalStartDate is never used.
   - End Date   = HiBob employee.lastDayOfWork ("Last day of work") of that
-    SAME selected profile -- never mixed across profiles.
+    SAME selected profile -- never mixed across profiles. A null Bob End
+    Date is omitted from the PATCH, never sent as null (null clears Benivo).
 """
 
 from dataclasses import dataclass, field
@@ -40,36 +47,45 @@ AMBIGUITY_MULTIPLE_ROOT_PROFILES = "MULTIPLE_ROOT_PROFILES"
 AMBIGUITY_MULTIPLE_PRIVATE_PROFILES = "MULTIPLE_PRIVATE_PROFILES"
 AMBIGUITY_CROSS_KEY_CONFLICT = "CROSS_KEY_CONFLICT"
 
-# --- Per-field comparison (Start / End columns) -------------------------------------
+# --- Per-field comparison (Start / End columns), Bob vs last sent ----------------------
 COMPARISON_SAME = "SAME"
 COMPARISON_DIFFERENT = "DIFFERENT"
-# Bob has no Last Working Day but Benivo has an End Date: never treated as
-# "clear Benivo" -- Benivo null behavior is unconfirmed.
+# Bob has no Last Working Day but we previously sent an End Date: never
+# treated as "clear Benivo" -- the End field is simply omitted.
 COMPARISON_NO_BOB_END_DATE = "NO_BOB_END_DATE"
 COMPARISON_NOT_EVALUATED = "NOT_EVALUATED"
 
-# --- Per-case reconciliation result (exactly one per case) ---------------------------
+# --- Per-case comparison result (exactly one per case) -------------------------------
 NO_CHANGE = "NO_CHANGE"
 START_UPDATE_REQUIRED = "START_UPDATE_REQUIRED"
 END_UPDATE_REQUIRED = "END_UPDATE_REQUIRED"
 BOTH_UPDATE_REQUIRED = "BOTH_UPDATE_REQUIRED"
 BOB_END_DATE_INVALID = "BOB_END_DATE_INVALID"
-BENIVO_LOOKUP_FAILED = "BENIVO_LOOKUP_FAILED"
-# Lookup succeeded (HTTP 200, no error) but Benivo returned no user for the
-# email this automation created the case with -- observed in UAT
-# 2026-10-20 for most posted cases; distinct from a transport failure.
-BENIVO_USER_NOT_FOUND = "BENIVO_USER_NOT_FOUND"
-BENIVO_ASSIGNMENT_NOT_FOUND = "BENIVO_ASSIGNMENT_NOT_FOUND"
-BENIVO_ASSIGNMENT_AMBIGUOUS = "BENIVO_ASSIGNMENT_AMBIGUOUS"
-BENIVO_START_DATE_MISSING = "BENIVO_START_DATE_MISSING"
-BENIVO_DATE_UNEXPECTED_FORMAT = "BENIVO_DATE_UNEXPECTED_FORMAT"
+# Our own audit history cannot give a trustworthy last-sent Start Date
+# (no successful CREATE_USER row, or a date we cannot parse) -- fail closed.
+LAST_SENT_STATE_INVALID = "LAST_SENT_STATE_INVALID"
 UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
 # The match statuses MATCH_KEY_MISSING, BOB_PROFILE_NOT_FOUND,
 # MATCH_AMBIGUOUS, BOB_START_DATE_MISSING and BOB_START_DATE_INVALID end
-# evaluation before any Benivo lookup and are used as the result itself.
+# evaluation before any comparison and are used as the result itself.
 
-# Shown on every report row: nothing in this feature may write.
-WRITE_NOT_AUTHORIZED = "NOT AUTHORIZED (read-only foundation)"
+UPDATE_REQUIRED_RESULTS = (START_UPDATE_REQUIRED, END_UPDATE_REQUIRED, BOTH_UPDATE_REQUIRED)
+
+# --- Per-case write execution status (separate from the comparison result) -----------
+WRITE_NOT_REQUIRED = "NOT_REQUIRED"  # NO_CHANGE: nothing to send
+WRITE_BLOCKED = "BLOCKED"  # fail-closed comparison result: never written
+WRITE_DISABLED = "DISABLED"  # HIBOB_RECONCILIATION_WRITE_ENABLED is not true
+WRITE_DRY_RUN = "DRY_RUN"  # write flag on, but BENIVO_DRY_RUN is not false
+WRITE_SUCCESS = "SUCCESS"  # Benivo 2xx and UPDATE_BOB_DATES/SUCCESS audited
+WRITE_FAILED = "FAILED"  # Benivo error / transport failure (audited as FAILED when possible)
+# Benivo 2xx, but the SUCCESS audit row could not be written: last-known-sent
+# state does NOT advance, so the next run re-sends the same (idempotent) PATCH.
+WRITE_AUDIT_FAILED = "AUDIT_FAILED"
+
+# --- Step-level write mode ------------------------------------------------------------
+WRITE_MODE_ENABLED = "ENABLED"
+WRITE_MODE_DISABLED = "DISABLED"
+WRITE_MODE_DRY_RUN = "DRY_RUN"
 
 # --- Step-level status ----------------------------------------------------------------
 STEP_DISABLED = "DISABLED"
@@ -81,7 +97,7 @@ STEP_BOB_SOURCE_UNAVAILABLE = "BOB_SOURCE_UNAVAILABLE"
 @dataclass
 class BobReconciliationResult:
     application_eid: str
-    benivo_assignment_id: Optional[int]
+    benivo_assignment_id: Optional[int]  # = Benivo caseId (PATCH findBy.caseId)
     benivo_user_id: Optional[str] = None
     email_masked: Optional[str] = None
     case_created_at: Optional[datetime] = None
@@ -93,12 +109,20 @@ class BobReconciliationResult:
     selected_hibob_id: Optional[str] = None
     selected_bob_start_date: Optional[str] = None
     selected_bob_last_working_day: Optional[str] = None
-    benivo_start_date: Optional[str] = None
-    benivo_end_date: Optional[str] = None
+    # Last-known-sent state, rebuilt from our successful audit history (NOT read from Benivo).
+    last_sent_start_date: Optional[str] = None
+    last_sent_end_date: Optional[str] = None
+    last_sent_source_action: Optional[str] = None  # CREATE_USER / UPDATE_BOB_DATES
+    last_sent_at: Optional[datetime] = None  # posted_at of that audit row
     start_comparison: str = COMPARISON_NOT_EVALUATED
     end_comparison: str = COMPARISON_NOT_EVALUATED
     result: Optional[str] = None
     error_reason: Optional[str] = None
+    # Write execution.
+    write_status: Optional[str] = None
+    patch_fields: Optional[str] = None  # e.g. "startDateOfAssignment,endDateOfAssignment"
+    http_status_code: Optional[int] = None
+    write_error: Optional[str] = None
     checked_at: Optional[datetime] = None
 
 
@@ -106,5 +130,6 @@ class BobReconciliationResult:
 class BobReconciliationRun:
     status: str
     go_live_at: Optional[datetime] = None
+    write_mode: Optional[str] = None
     results: List[BobReconciliationResult] = field(default_factory=list)
     error: Optional[str] = None

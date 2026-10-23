@@ -1,12 +1,14 @@
-"""HiBob -> Benivo date reconciliation (read-only observation). Every external call is mocked; nothing here can reach Benivo, HiBob or Postgres."""
+"""HiBob -> Benivo date reconciliation (last-known-sent comparison + gated, audited Case PATCH). Every external call is mocked; nothing here can reach Benivo, HiBob or Postgres."""
 
 import inspect
-from datetime import date, datetime, timezone
+import json
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
 
 from app.models import bob_reconciliation as rc
+from app.models.domain import SUCCESS
 from app.services import bob_reconciliation_service as svc
 
 GO_LIVE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -33,14 +35,6 @@ def _row(start="2026-11-23", lwd=None, hibob_id=None, current=True, email="jane@
         "raw_employee_lastdayofwork": lwd,
         "in_latest_extract": current,
     }
-
-
-def _assignment(case_id, start="2026-11-23T00:00:00+00:00", end=None):
-    return {"assignmentId": case_id, "startDateOfAssignment": start, "endDateOfAssignment": end}
-
-
-def _lookup(email, assignments, success=True, error=None):
-    return {"success": success, "status_code": 200 if success else 500, "user_email": email, "assignments": assignments, "error": error}
 
 
 def _by_eid(run):
@@ -363,176 +357,255 @@ def test_existing_employee_with_old_start_date_is_valid_pt6vwzwE_shape():
     assert result.selected_bob_last_working_day is None
 
 
-def test_personal_email_case_recovers_through_private_email_pubTgzwS_shape():
-    cohort = [_case("pubTgzwS", "person@gmail.example", 21)]
-    profiles = {"person@gmail.example": [_row("2026-10-19", hibob_id="CORP", key=PRIVATE)]}
-    lookups = {"person@gmail.example": _lookup("person@gmail.example", [_assignment(21, "2026-10-12")])}
-
-    with _Env(cohort, profiles, lookups):
-        run = svc.reconcile_bob_dates()
-
-    result = run.results[0]
-    assert result.bob_match_key == PRIVATE and result.selected_hibob_id == "CORP"
-    assert result.selected_bob_start_date == "2026-10-19" and result.result == rc.START_UPDATE_REQUIRED
-
-
 def test_original_start_date_is_never_read():
     source = inspect.getsource(svc).lower() + svc.hibob_repository.PROFILES_BY_EMAIL_SQL.lower()
     assert "originalstartdate" not in source.replace("work.originalstartdate is never used", "")
 
 
 # ---------------------------------------------------------------------------
-# Comparison -- Start, End and combined results
+# Last-known-sent state -- rebuilt from our own successful audit history
 # ---------------------------------------------------------------------------
 
-def _evaluate(rows, assignment, case_id=500):
+T0 = datetime(2026, 10, 2, 9, 0, tzinfo=timezone.utc)
+
+
+def _at(days):
+    return T0 + timedelta(days=days)
+
+
+def _create_row(start="2026-11-23", eid="A", posted_at=T0, status=SUCCESS):
+    # The real CREATE_USER request_payload key set (benivo.post_log, 2026-10-23).
+    payload = {
+        "firstName": "Jane", "lastName": "Doe", "email": "jane@x.com", "policy": "Tier 1", "officeId": 7,
+        "officeName": "Bucharest", "startDateOfAssignment": start, "homeCountry": "Romania", "phoneNumber": "+40700000000",
+    }
+    return {"application_eid": eid, "action": "CREATE_USER", "status": status, "request_payload": payload,
+            "posted_at": posted_at, "id": next(_ids)}
+
+
+def _bob_row(start=None, end=None, eid="A", posted_at=None, status=SUCCESS, case_id=1):
+    data = {}
+    if start is not None:
+        data["startDateOfAssignment"] = start
+    if end is not None:
+        data["endDateOfAssignment"] = end
+    return {"application_eid": eid, "action": "UPDATE_BOB_DATES", "status": status,
+            "request_payload": {"findBy": {"caseId": case_id}, "data": data}, "posted_at": posted_at or _at(1), "id": next(_ids)}
+
+
+def test_state_initial_start_from_real_create_user_payload_shape():
+    state = svc.reconstruct_last_sent_state([_create_row("2026-11-16")])
+    assert state.error is None and state.start_date == date(2026, 11, 16)
+    assert state.source_action == "CREATE_USER" and state.source_posted_at == T0
+
+
+def test_state_initial_end_absent_because_create_user_never_sends_one():
+    state = svc.reconstruct_last_sent_state([_create_row()])
+    assert state.end_date is None
+
+
+def test_state_legacy_midnight_datetime_start_is_its_calendar_date():
+    assert svc.reconstruct_last_sent_state([_create_row("2026-11-02T00:00:00Z")]).start_date == date(2026, 11, 2)
+
+
+def test_state_start_only_update_replaces_start():
+    state = svc.reconstruct_last_sent_state([_create_row("2026-11-23"), _bob_row(start="2026-12-01")])
+    assert (state.start_date, state.end_date, state.source_action) == (date(2026, 12, 1), None, "UPDATE_BOB_DATES")
+
+
+def test_state_end_only_update_sets_end_and_keeps_start():
+    state = svc.reconstruct_last_sent_state([_create_row("2026-11-23"), _bob_row(end="2027-10-31")])
+    assert (state.start_date, state.end_date) == (date(2026, 11, 23), date(2027, 10, 31))
+
+
+def test_state_both_fields_update():
+    state = svc.reconstruct_last_sent_state([_create_row(), _bob_row(start="2026-12-01", end="2027-11-30")])
+    assert (state.start_date, state.end_date) == (date(2026, 12, 1), date(2027, 11, 30))
+
+
+def test_state_replays_chronologically_by_posted_at_not_input_or_created_order():
+    rows = [
+        _bob_row(end="2027-09-30", posted_at=_at(300)),
+        _create_row("2026-11-23", posted_at=_at(0)),
+        _bob_row(start="2027-01-15", posted_at=_at(100)),
+        _bob_row(start="2026-12-01", posted_at=_at(10)),
+    ]
+    rows[0]["created_at"], rows[2]["created_at"] = _at(1), _at(999)  # created_at must play no part
+    state = svc.reconstruct_last_sent_state(rows)
+    assert (state.start_date, state.end_date, state.source_posted_at) == (date(2027, 1, 15), date(2027, 9, 30), _at(300))
+
+
+def test_state_omitted_fields_preserve_previous_values():
+    rows = [_create_row("2026-11-23"), _bob_row(start="2026-12-01", end="2027-11-30", posted_at=_at(1)),
+            _bob_row(start="2027-02-01", posted_at=_at(2))]
+    assert svc.reconstruct_last_sent_state(rows).end_date == date(2027, 11, 30)
+
+
+@pytest.mark.parametrize("status", ["FAILED", "PENDING", "ALREADY_EXISTS", None])
+def test_state_ignores_every_non_success_update(status):
+    rows = [_create_row("2026-11-23"), _bob_row(start="2030-01-01", end="2031-01-01", status=status)]
+    state = svc.reconstruct_last_sent_state(rows)
+    assert (state.start_date, state.end_date, state.source_action) == (date(2026, 11, 23), None, "CREATE_USER")
+
+
+def test_state_ignores_update_case_rows():
+    update_case = {"application_eid": "A", "action": "UPDATE_CASE", "status": SUCCESS, "posted_at": _at(1), "id": 1,
+                   "request_payload": {"findBy": {"caseId": 1}, "data": {"startDateOfAssignment": "2030-01-01"}}}
+    assert svc.reconstruct_last_sent_state([_create_row("2026-11-23"), update_case]).start_date == date(2026, 11, 23)
+
+
+def test_state_without_successful_create_user_fails_closed():
+    assert svc.reconstruct_last_sent_state([]).error
+    assert svc.reconstruct_last_sent_state([_create_row(status="FAILED"), _bob_row(start="2026-12-01")]).error
+
+
+@pytest.mark.parametrize("bad_start", ["2026-11-23T10:30:00Z", "23/11/2026", None])
+def test_state_with_unusable_start_fails_closed(bad_start):
+    assert svc.reconstruct_last_sent_state([_create_row(bad_start)]).error
+
+
+# ---------------------------------------------------------------------------
+# Comparison against last sent + minimal PATCH payload
+# ---------------------------------------------------------------------------
+
+def _evaluate(bob_rows, history, case_id=500):
     case = _case("A", "a@x.com", case_id)
-    result, selection = svc.evaluate_bob_side(case, {"a@x.com": rows}, GO_LIVE)
-    assert result.result is None, result.result
-    return svc.evaluate_benivo_side(result, selection, _lookup("a@x.com", [assignment]), "a@x.com")
+    profiles = {"a@x.com": [dict(r, match_email="a@x.com") for r in bob_rows]}
+    return svc.evaluate_case(case, profiles, {"A": history}, GO_LIVE)
 
 
 @pytest.mark.parametrize(
-    "bob_start,bob_end,benivo_start,benivo_end,start_cmp,end_cmp,expected",
+    "bob_start,bob_end,history,start_cmp,end_cmp,expected,data",
     [
-        ("2026-11-23", "2027-11-22", "2026-11-23T00:00:00+01:00", "2027-11-22T00:00:00Z", "SAME", "SAME", rc.NO_CHANGE),
-        ("2026-11-30", "2027-11-22", "2026-11-23", "2027-11-22", "DIFFERENT", "SAME", rc.START_UPDATE_REQUIRED),
-        ("2026-11-23", "2027-12-31", "2026-11-23", "2027-11-22", "SAME", "DIFFERENT", rc.END_UPDATE_REQUIRED),
-        ("2026-11-30", "2027-12-31", "2026-11-23", "2027-11-22", "DIFFERENT", "DIFFERENT", rc.BOTH_UPDATE_REQUIRED),
-        ("2026-11-23", "2027-11-22", "2026-11-23", None, "SAME", "DIFFERENT", rc.END_UPDATE_REQUIRED),
-        ("2026-11-23", None, "2026-11-23", "2027-11-22", "SAME", rc.COMPARISON_NO_BOB_END_DATE, rc.NO_CHANGE),
-        ("2026-11-23", None, "2026-11-23", None, "SAME", "SAME", rc.NO_CHANGE),
-        ("2026-11-30", None, "2026-11-23", "2027-11-22", "DIFFERENT", rc.COMPARISON_NO_BOB_END_DATE, rc.START_UPDATE_REQUIRED),
+        ("2026-11-23", None, [_create_row("2026-11-23")], "SAME", "SAME", rc.NO_CHANGE, None),
+        ("2026-11-30", None, [_create_row("2026-11-23")], "DIFFERENT", "SAME", rc.START_UPDATE_REQUIRED,
+         {"startDateOfAssignment": "2026-11-30"}),
+        ("2026-11-23", "2027-10-31", [_create_row("2026-11-23")], "SAME", "DIFFERENT", rc.END_UPDATE_REQUIRED,
+         {"endDateOfAssignment": "2027-10-31"}),
+        ("2026-11-30", "2027-10-31", [_create_row("2026-11-23")], "DIFFERENT", "DIFFERENT", rc.BOTH_UPDATE_REQUIRED,
+         {"startDateOfAssignment": "2026-11-30", "endDateOfAssignment": "2027-10-31"}),
+        ("2026-11-23", "2027-10-31", [_create_row("2026-11-23"), _bob_row(end="2027-10-31")], "SAME", "SAME", rc.NO_CHANGE, None),
+        ("2026-11-23", "2027-12-31", [_create_row("2026-11-23"), _bob_row(end="2027-10-31")], "SAME", "DIFFERENT",
+         rc.END_UPDATE_REQUIRED, {"endDateOfAssignment": "2027-12-31"}),
     ],
 )
-def test_start_end_comparison_matrix(bob_start, bob_end, benivo_start, benivo_end, start_cmp, end_cmp, expected):
-    result = _evaluate([_row(bob_start, lwd=bob_end)], _assignment(500, benivo_start, benivo_end))
+def test_comparison_matrix_and_minimal_payload(bob_start, bob_end, history, start_cmp, end_cmp, expected, data):
+    result, payload = _evaluate([_row(bob_start, lwd=bob_end)], history)
     assert (result.start_comparison, result.end_comparison, result.result) == (start_cmp, end_cmp, expected)
+    if data is None:
+        assert payload is None and result.write_status == rc.WRITE_NOT_REQUIRED and result.patch_fields is None
+    else:
+        assert payload == {"findBy": {"caseId": 500}, "data": data}  # never an unchanged field
+        assert result.patch_fields == ",".join(data)
 
 
-def test_null_bob_end_never_marks_benivo_end_for_clearing():
-    result = _evaluate([_row("2026-11-23", lwd=None)], _assignment(500, "2026-11-23", "2027-11-22"))
-    assert result.result == rc.NO_CHANGE
-    assert result.end_comparison == rc.COMPARISON_NO_BOB_END_DATE
-    assert result.selected_bob_last_working_day is None and result.benivo_end_date == "2027-11-22"
+def test_bob_null_end_never_clears_last_sent_end():
+    history = [_create_row("2026-11-23"), _bob_row(end="2027-10-31")]
+    result, payload = _evaluate([_row("2026-11-23", lwd=None)], history)
+    assert result.end_comparison == rc.COMPARISON_NO_BOB_END_DATE and result.result == rc.NO_CHANGE and payload is None
+
+    result, payload = _evaluate([_row("2026-12-01", lwd=None)], history)
+    assert result.result == rc.START_UPDATE_REQUIRED
+    assert payload["data"] == {"startDateOfAssignment": "2026-12-01"}  # End omitted -- never null
+    assert result.last_sent_end_date == "2027-10-31"
 
 
-def test_latest_start_is_compared_with_current_benivo_value():
-    rows = [_row("2022-03-01", lwd="2026-10-31", hibob_id="P"), _row("2026-11-23", hibob_id="P")]
-    result = _evaluate(rows, _assignment(500, "2026-11-23T00:00:00+01:00"))
-    assert result.selected_bob_start_date == "2026-11-23" and result.result == rc.NO_CHANGE
+def test_last_sent_columns_come_from_the_audit_history():
+    history = [_create_row("2026-11-23"), _bob_row(end="2027-10-31", posted_at=_at(5))]
+    result, _ = _evaluate([_row("2026-11-23", lwd="2027-10-31")], history)
+    assert (result.last_sent_start_date, result.last_sent_end_date) == ("2026-11-23", "2027-10-31")
+    assert (result.last_sent_source_action, result.last_sent_at) == ("UPDATE_BOB_DATES", _at(5))
 
 
-def test_malformed_bob_last_working_day_fails_closed():
-    result = _evaluate([_row("2026-11-30", lwd="31/01/2027")], _assignment(500, "2026-11-23"))
-    assert result.result == rc.BOB_END_DATE_INVALID
-    assert result.start_comparison == rc.COMPARISON_DIFFERENT  # still visible, but no update result
-    assert result.end_comparison == rc.COMPARISON_NOT_EVALUATED
-    assert result.selected_bob_last_working_day == "31/01/2027"
+def test_malformed_bob_last_working_day_blocks_the_whole_case():
+    result, payload = _evaluate([_row("2026-12-01", lwd="31/01/2027")], [_create_row("2026-11-23")])
+    assert result.result == rc.BOB_END_DATE_INVALID and payload is None and result.write_status == rc.WRITE_BLOCKED
 
 
-def test_unexpected_benivo_end_format_fails_closed_when_bob_end_present():
-    result = _evaluate([_row("2026-11-23", lwd="2027-11-22")], _assignment(500, "2026-11-23", "2027-11-22T09:00:00Z"))
-    assert result.result == rc.BENIVO_DATE_UNEXPECTED_FORMAT
-    assert "endDateOfAssignment" in result.error_reason
+def test_unusable_last_sent_state_blocks_the_case():
+    result, payload = _evaluate([_row("2026-12-01")], [])
+    assert result.result == rc.LAST_SENT_STATE_INVALID and payload is None and result.write_status == rc.WRITE_BLOCKED
+    assert result.error_reason
 
 
-def test_unexpected_benivo_end_format_irrelevant_when_bob_end_null():
-    result = _evaluate([_row("2026-11-23", lwd=None)], _assignment(500, "2026-11-23", "garbage"))
-    assert result.result == rc.NO_CHANGE and result.end_comparison == rc.COMPARISON_NO_BOB_END_DATE
+def test_patch_payload_dates_are_yyyy_mm_dd_and_none_is_omitted():
+    payload = svc.build_bob_dates_patch_payload("1013610", date(2026, 11, 1), None)
+    assert payload == {"findBy": {"caseId": 1013610}, "data": {"startDateOfAssignment": "2026-11-01"}}
+    assert "null" not in json.dumps(payload)
+    assert svc.build_bob_dates_patch_payload(1, None, date(2027, 10, 31))["data"] == {"endDateOfAssignment": "2027-10-31"}
 
 
-@pytest.mark.parametrize("benivo_start,expected", [(None, rc.BENIVO_START_DATE_MISSING), ("2026-11-23T08:00:00Z", rc.BENIVO_DATE_UNEXPECTED_FORMAT)])
-def test_bad_benivo_start_fails_closed(benivo_start, expected):
-    assert _evaluate([_row("2026-11-23")], _assignment(500, benivo_start)).result == expected
-
-
-def test_lookup_failure_and_user_mismatch():
-    case = _case("A", "a@x.com", 500)
-    result, selection = svc.evaluate_bob_side(case, {"a@x.com": [_row()]}, GO_LIVE)
-    failed = svc.evaluate_benivo_side(result, selection, _lookup(None, [], success=False, error="HTTP 500: boom"), "a@x.com")
-    assert failed.result == rc.BENIVO_LOOKUP_FAILED and failed.error_reason == "HTTP 500: boom"
-
-    result, selection = svc.evaluate_bob_side(case, {"a@x.com": [_row()]}, GO_LIVE)
-    mismatch = svc.evaluate_benivo_side(result, selection, _lookup("other@x.com", [_assignment(500)]), "a@x.com")
-    assert mismatch.result == rc.BENIVO_LOOKUP_FAILED
-
-
-def test_benivo_returns_no_user_is_its_own_result():
-    # Observed in UAT 2026-10-20: HTTP 200, hasError=false, data.user=null, no assignments.
-    case = _case("A", "a@x.com", 500)
-    result, selection = svc.evaluate_bob_side(case, {"a@x.com": [_row()]}, GO_LIVE)
-    no_user = svc.evaluate_benivo_side(result, selection, _lookup(None, []), "a@x.com")
-    assert no_user.result == rc.BENIVO_USER_NOT_FOUND
-    assert (no_user.start_comparison, no_user.end_comparison) == (rc.COMPARISON_NOT_EVALUATED, rc.COMPARISON_NOT_EVALUATED)
+@pytest.mark.parametrize("case_id,start,end", [(None, date(2026, 1, 1), None), ("abc", date(2026, 1, 1), None), (True, date(2026, 1, 1), None), (1, None, None)])
+def test_patch_payload_refuses_invalid_case_id_or_empty_data(case_id, start, end):
+    with pytest.raises(ValueError):
+        svc.build_bob_dates_patch_payload(case_id, start, end)
 
 
 # ---------------------------------------------------------------------------
-# Assignment selection -- strictly assignmentId == caseId
+# Orchestration: reconcile_bob_dates(run_id) -- gates, PATCH, audit, isolation
 # ---------------------------------------------------------------------------
 
-def test_select_assignment_by_case_id_never_first_element():
-    assignments = [_assignment(111, "2020-01-01"), _assignment(222, "2026-11-23")]
-    assignment, error = svc.select_assignment(assignments, 222)
-    assert error is None and assignment["startDateOfAssignment"] == "2026-11-23"
-
-    result = _evaluate([_row("2026-11-23")], _assignment(500), case_id=500)
-    assert result.result == rc.NO_CHANGE
-
-    case = _case("A", "a@x.com", 222)
-    result, selection = svc.evaluate_bob_side(case, {"a@x.com": [_row("2026-11-23")]}, GO_LIVE)
-    svc.evaluate_benivo_side(result, selection, _lookup("a@x.com", assignments), "a@x.com")
-    assert result.benivo_start_date == "2026-11-23" and result.result == rc.NO_CHANGE
+RUN_ID = "run-123"
 
 
-def test_select_assignment_accepts_string_ids_and_legacy_key():
-    assert svc.select_assignment([{"assignmentId": "222"}], 222)[0] == {"assignmentId": "222"}
-    assert svc.select_assignment([{"assignmentID": 222}], "222")[0] == {"assignmentID": 222}
+def _ok(status_code=204):
+    return {"success": True, "status_code": status_code, "raw_response": {}, "error": None}
 
 
-def test_select_assignment_not_found_and_ambiguous():
-    assert svc.select_assignment([{"assignmentId": 111}], 222) == (None, rc.BENIVO_ASSIGNMENT_NOT_FOUND)
-    assert svc.select_assignment([], 222) == (None, rc.BENIVO_ASSIGNMENT_NOT_FOUND)
-    assert svc.select_assignment([{"assignmentId": 1}], None) == (None, rc.BENIVO_ASSIGNMENT_NOT_FOUND)
-    assert svc.select_assignment([{"assignmentId": 222}, {"assignmentId": "222"}], 222) == (None, rc.BENIVO_ASSIGNMENT_AMBIGUOUS)
+def _err(status_code=400, error='{"hasError": true}'):
+    return {"success": False, "status_code": status_code, "raw_response": {"hasError": True}, "error": error}
 
-
-# ---------------------------------------------------------------------------
-# Orchestration: reconcile_bob_dates()
-# ---------------------------------------------------------------------------
 
 class _Env:
-    """Patches every boundary the service touches. Benivo write functions explode if ever called."""
+    """Patches every boundary the service touches. Benivo calls other than token + update_case explode if ever called."""
 
-    def __init__(self, cohort, profiles, lookups=None, go_live=GO_LIVE, token_error=None, hibob_error=None):
-        self.cohort, self.profiles, self.lookups = cohort, profiles, lookups or {}
-        self.go_live, self.token_error, self.hibob_error = go_live, token_error, hibob_error
+    def __init__(self, cohort, profiles, history=None, responses=None, go_live=GO_LIVE, write_enabled=True, dry_run=False,
+                 token_error=None, hibob_error=None, audit_error=None):
+        self.cohort, self.profiles, self.history = cohort, profiles, history or {}
+        self.responses = responses or {}
+        self.go_live, self.write_enabled, self.dry_run = go_live, write_enabled, dry_run
+        self.token_error, self.hibob_error, self.audit_error = token_error, hibob_error, audit_error
+        self.audited = []
 
     def __enter__(self):
         self.patches = [
             patch.object(svc.config, "hibob_reconciliation_go_live_at", return_value=self.go_live),
+            patch.object(svc.config, "hibob_reconciliation_write_enabled", return_value=self.write_enabled),
+            patch.object(svc.config, "is_dry_run", return_value=self.dry_run),
             patch.object(svc.reconciliation_repository, "get_reconciliation_cohort", return_value=self.cohort),
+            patch.object(svc.reconciliation_repository, "get_successful_date_history", side_effect=self._history),
             patch.object(svc.hibob_repository, "get_profiles_by_emails", side_effect=self.hibob_error or self._profiles),
             patch.object(svc.benivo_client, "get_access_token", side_effect=self.token_error, return_value="tok"),
-            patch.object(svc.benivo_client, "get_user_assignments", side_effect=self._lookup),
+            patch.object(svc.benivo_client, "update_case", side_effect=self._update_case),
+            patch.object(svc.post_log_repository, "record_post_log_row", side_effect=self._audit),
             patch.object(svc.benivo_client, "create_user", side_effect=AssertionError("create_user must never be called")),
-            patch.object(svc.benivo_client, "update_case", side_effect=AssertionError("update_case must never be called")),
-            patch("app.clients.benivo_client.requests.patch", side_effect=AssertionError("no PATCH allowed")),
+            patch.object(svc.benivo_client, "get_user_assignments", side_effect=AssertionError("no live Benivo read")),
+            patch.object(svc.benivo_client, "find_user_by_email", side_effect=AssertionError("no live Benivo read")),
             patch("app.clients.benivo_client.requests.put", side_effect=AssertionError("no PUT allowed")),
+            patch("app.clients.benivo_client.requests.patch", side_effect=AssertionError("only via the mocked update_case")),
         ]
         mocks = [p.start() for p in self.patches]
-        self.go_live_mock, self.cohort_mock, self.hibob_mock, self.token_mock, self.lookup_mock = mocks[:5]
+        self.cohort_mock, self.history_mock, self.hibob_mock, self.token_mock, self.patch_mock = mocks[3], mocks[4], mocks[5], mocks[6], mocks[7]
         return self
 
     def _profiles(self, emails):
         list(emails)
         return self.profiles
 
-    def _lookup(self, token, email):
-        value = self.lookups[email]
+    def _history(self, eids):
+        list(eids)
+        return self.history
+
+    def _update_case(self, token, payload):
+        value = self.responses.get(payload["findBy"]["caseId"], _ok())
         if isinstance(value, Exception):
             raise value
         return value
+
+    def _audit(self, row):
+        if self.audit_error:
+            raise self.audit_error
+        self.audited.append(row)
 
     def __exit__(self, *exc):
         for p in reversed(self.patches):
@@ -540,27 +613,43 @@ class _Env:
         return False
 
 
-def test_disabled_when_go_live_unset_makes_no_io():
+def _one_case(start="2026-11-30", lwd=None, case_id=1013610, last_sent="2026-11-23", key=rc.BOB_MATCH_KEY_ROOT_EMAIL):
+    cohort = [_case("A", "jane@x.com", case_id)]
+    profiles = {"jane@x.com": [_row(start, lwd=lwd, key=key)]}
+    history = {"A": [_create_row(last_sent)]}
+    return cohort, profiles, history
+
+
+def test_config_write_flag_defaults_false_and_needs_explicit_true(monkeypatch):
+    from app import config
+    monkeypatch.delenv("HIBOB_RECONCILIATION_WRITE_ENABLED", raising=False)
+    assert config.hibob_reconciliation_write_enabled() is False
+    for value, expected in (("true", True), ("1", True), ("yes", True), ("false", False), ("on", False), ("", False)):
+        monkeypatch.setenv("HIBOB_RECONCILIATION_WRITE_ENABLED", value)
+        assert config.hibob_reconciliation_write_enabled() is expected, value
+
+
+def test_gate_go_live_unset_makes_no_io_and_no_write():
     with _Env([], {}, go_live=None) as env:
-        run = svc.reconcile_bob_dates()
+        run = svc.reconcile_bob_dates(RUN_ID)
 
     assert run.status == rc.STEP_DISABLED and run.results == []
-    for mock in (env.cohort_mock, env.hibob_mock, env.token_mock, env.lookup_mock):
+    for mock in (env.cohort_mock, env.history_mock, env.hibob_mock, env.token_mock, env.patch_mock):
         mock.assert_not_called()
 
 
 def test_go_live_boundary_is_passed_to_cohort_query():
     with _Env([], {}) as env:
-        svc.reconcile_bob_dates()
+        svc.reconcile_bob_dates(RUN_ID)
 
     env.cohort_mock.assert_called_once_with(GO_LIVE)
 
 
 def test_empty_cohort_completes_without_hibob_or_benivo_calls():
     with _Env([], {}) as env:
-        run = svc.reconcile_bob_dates()
+        run = svc.reconcile_bob_dates(RUN_ID)
 
-    assert run.status == rc.STEP_COMPLETED and run.go_live_at == GO_LIVE
+    assert run.status == rc.STEP_COMPLETED and run.write_mode == rc.WRITE_MODE_ENABLED
     env.hibob_mock.assert_not_called()
     env.token_mock.assert_not_called()
 
@@ -568,126 +657,136 @@ def test_empty_cohort_completes_without_hibob_or_benivo_calls():
 def test_malformed_go_live_raises_from_service():
     with patch.object(svc.config, "hibob_reconciliation_go_live_at", side_effect=ValueError("bad")):
         with pytest.raises(ValueError):
-            svc.reconcile_bob_dates()
+            svc.reconcile_bob_dates(RUN_ID)
 
 
-def test_mixed_cohort_is_candidate_isolated_and_never_writes():
-    cohort = [
-        _case("A-SAME", "same@x.com", 1),
-        _case("B-START", "start@x.com", 2),
-        _case("C-NOBOB", "nobob@x.com", 3),
-        _case("D-AMBIG", "ambig@x.com", 4),
-        _case("E-HTTPFAIL", "httpfail@x.com", 5),
-        _case("F-RAISES", "raises@x.com", 6),
-        _case("G-END", "end@x.com", 7),
-        _case("H-BOTH", "both@x.com", 8),
-        _case("I-NOSTART", "nostart@x.com", 9),
-        _case("J-BADSTART", "badstart@x.com", 10),
-        _case("K-MULTI", "multi@x.com", 11),
-    ]
-    profiles = {
-        "same@x.com": [_row("2026-11-23")],
-        "start@x.com": [_row("2026-11-30")],
-        "ambig@x.com": [_row("2026-11-23", lwd="2027-01-31", hibob_id="AMB"), _row("2026-11-23", lwd="2027-02-28", hibob_id="AMB")],
-        "httpfail@x.com": [_row()],
-        "raises@x.com": [_row()],
-        "end@x.com": [_row("2026-11-23", lwd="2027-06-30")],
-        "both@x.com": [_row("2026-11-30", lwd="2027-06-30")],
-        "nostart@x.com": [_row(None)],
-        "badstart@x.com": [_row("23/11/2026")],
-        "multi@x.com": [_row("2021-09-21", lwd="2026-10-31", hibob_id="MULTI"), _row("2026-11-23", lwd=None, hibob_id="MULTI")],
-    }
-    lookups = {
-        "same@x.com": _lookup("same@x.com", [_assignment(1, "2026-11-23T00:00:00+01:00")]),
-        "start@x.com": _lookup("start@x.com", [_assignment(2, "2026-11-23T00:00:00Z")]),
-        "httpfail@x.com": _lookup(None, [], success=False, error="HTTP 503: unavailable"),
-        "raises@x.com": ConnectionError("network down"),
-        "end@x.com": _lookup("end@x.com", [_assignment(7, "2026-11-23", None)]),
-        "both@x.com": _lookup("both@x.com", [_assignment(8, "2026-11-23", "2027-01-01")]),
-        "multi@x.com": _lookup("multi@x.com", [_assignment(11, "2026-11-23")]),
-    }
+@pytest.mark.parametrize(
+    "write_enabled,dry_run,mode,write_status",
+    [(False, False, rc.WRITE_MODE_DISABLED, rc.WRITE_DISABLED), (False, True, rc.WRITE_MODE_DISABLED, rc.WRITE_DISABLED),
+     (True, True, rc.WRITE_MODE_DRY_RUN, rc.WRITE_DRY_RUN)],
+)
+def test_closed_write_gate_sends_nothing_but_still_reports_the_would_be_patch(write_enabled, dry_run, mode, write_status):
+    cohort, profiles, history = _one_case()
 
-    with _Env(cohort, profiles, lookups) as env:
-        run = svc.reconcile_bob_dates()
+    with _Env(cohort, profiles, history, write_enabled=write_enabled, dry_run=dry_run) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
 
-    results = _by_eid(run)
-    assert run.status == rc.STEP_COMPLETED
-    assert results["A-SAME"].result == rc.NO_CHANGE
-    assert results["B-START"].result == rc.START_UPDATE_REQUIRED
-    assert results["C-NOBOB"].result == rc.BOB_PROFILE_NOT_FOUND
-    assert results["D-AMBIG"].result == rc.MATCH_AMBIGUOUS
-    assert results["E-HTTPFAIL"].result == rc.BENIVO_LOOKUP_FAILED
-    assert results["F-RAISES"].result == rc.BENIVO_LOOKUP_FAILED
-    assert results["G-END"].result == rc.END_UPDATE_REQUIRED  # processed although E and F failed before it
-    assert results["H-BOTH"].result == rc.BOTH_UPDATE_REQUIRED
-    assert results["I-NOSTART"].result == rc.BOB_START_DATE_MISSING
-    assert results["J-BADSTART"].result == rc.BOB_START_DATE_INVALID
-    assert results["K-MULTI"].result == rc.NO_CHANGE
-    assert results["K-MULTI"].bob_records_found == 2
-
-    looked_up = sorted(call.args[1] for call in env.lookup_mock.call_args_list)
-    assert looked_up == ["both@x.com", "end@x.com", "httpfail@x.com", "multi@x.com", "raises@x.com", "same@x.com", "start@x.com"]
-    env.token_mock.assert_called_once()  # one token for the whole step
-    env.hibob_mock.assert_called_once()  # one batched HiBob read
-
-
-def test_bob_missing_at_creation_then_found_later_is_compared():
-    cohort = [_case("C", "later@x.com", 3)]
-
-    with _Env(cohort, {}):
-        first = svc.reconcile_bob_dates()
-
-    assert first.status == rc.STEP_COMPLETED and first.results[0].result == rc.BOB_PROFILE_NOT_FOUND
-
-    profiles = {"later@x.com": [_row("2026-11-30")]}
-    lookups = {"later@x.com": _lookup("later@x.com", [_assignment(3, "2026-11-02")])}
-    with _Env(cohort, profiles, lookups):
-        later = svc.reconcile_bob_dates()
-
-    assert later.results[0].result == rc.START_UPDATE_REQUIRED
-
-
-def test_read_only_lookups_run_regardless_of_benivo_dry_run(monkeypatch):
-    monkeypatch.setenv("BENIVO_DRY_RUN", "true")
-    cohort = [_case("A", "same@x.com", 1)]
-    profiles = {"same@x.com": [_row("2026-11-23")]}
-    lookups = {"same@x.com": _lookup("same@x.com", [_assignment(1, "2026-11-23")])}
-
-    with _Env(cohort, profiles, lookups) as env:
-        run = svc.reconcile_bob_dates()
-
-    assert run.results[0].result == rc.NO_CHANGE
-    env.lookup_mock.assert_called_once()
-
-
-def test_token_failure_marks_pending_cases_failed_but_step_completes():
-    cohort = [_case("A", "same@x.com", 1), _case("C", "nobob@x.com", 3)]
-    profiles = {"same@x.com": [_row()]}
-
-    with _Env(cohort, profiles, token_error=RuntimeError("Failed to obtain Benivo token: 401 secret-ish body")) as env:
-        run = svc.reconcile_bob_dates()
-
-    results = _by_eid(run)
-    assert run.status == rc.STEP_COMPLETED
-    assert results["A"].result == rc.BENIVO_LOOKUP_FAILED
-    assert "secret-ish" not in (results["A"].error_reason or "")
-    assert results["C"].result == rc.BOB_PROFILE_NOT_FOUND
-    env.lookup_mock.assert_not_called()
-
-
-def test_hibob_source_unavailable_returns_step_status_without_lookups():
-    with _Env([_case("A", "same@x.com", 1)], {}, hibob_error=RuntimeError("connection refused")) as env:
-        run = svc.reconcile_bob_dates()
-
-    assert run.status == rc.STEP_BOB_SOURCE_UNAVAILABLE and run.results == []
-    assert "connection refused" in run.error
+    result = run.results[0]
+    assert run.write_mode == mode and result.write_status == write_status
+    assert result.result == rc.START_UPDATE_REQUIRED and result.patch_fields == "startDateOfAssignment"
     env.token_mock.assert_not_called()
+    env.patch_mock.assert_not_called()
+    assert env.audited == []
 
 
-def test_unexpected_error_in_one_case_does_not_stop_the_next():
+def test_all_gates_open_patches_the_stored_case_id_and_audits_success():
+    cohort, profiles, history = _one_case(start="2026-11-30", lwd="2027-10-31", case_id=1013610)
+
+    with _Env(cohort, profiles, history, responses={1013610: _ok(204)}) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    env.patch_mock.assert_called_once_with(
+        "tok", {"findBy": {"caseId": 1013610}, "data": {"startDateOfAssignment": "2026-11-30", "endDateOfAssignment": "2027-10-31"}}
+    )
+    result = run.results[0]
+    assert (result.result, result.write_status, result.http_status_code) == (rc.BOTH_UPDATE_REQUIRED, rc.WRITE_SUCCESS, 204)
+    assert len(env.audited) == 1
+    row = env.audited[0]
+    assert (row["action"], row["status"], row["run_id"], row["application_eid"]) == ("UPDATE_BOB_DATES", "SUCCESS", RUN_ID, "A")
+    assert row["benivo_assignment_id"] == 1013610 and row["benivo_user_id"] == "U-A" and row["http_status_code"] == 204
+    assert row["request_payload"] == env.patch_mock.call_args.args[1]  # exactly what was sent
+    env.token_mock.assert_called_once()
+
+
+def test_non_2xx_patch_is_audited_failed():
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, responses={1013610: _err(400)}) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    result = run.results[0]
+    assert (result.write_status, result.http_status_code) == (rc.WRITE_FAILED, 400) and result.write_error
+    assert [(r["status"], r["http_status_code"]) for r in env.audited] == [("FAILED", 400)]
+    assert result.result == rc.START_UPDATE_REQUIRED  # the comparison stays visible
+
+
+def test_transport_exception_is_audited_failed_never_success():
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, responses={1013610: ConnectionError("reset")}) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.results[0].write_status == rc.WRITE_FAILED and "ConnectionError" in run.results[0].write_error
+    assert [(r["status"], r["http_status_code"]) for r in env.audited] == [("FAILED", None)]
+
+
+def test_patch_success_but_audit_failure_is_loud_and_does_not_claim_success(caplog):
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, audit_error=RuntimeError("db down")):
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.results[0].write_status == rc.WRITE_AUDIT_FAILED and "audit insert failed" in run.results[0].write_error
+    assert any(record.levelname == "CRITICAL" for record in caplog.records)
+
+
+def test_patch_failure_and_audit_failure_stays_failed():
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, responses={1013610: _err(500)}, audit_error=RuntimeError("db down")):
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.results[0].write_status == rc.WRITE_FAILED and "audit insert failed" in run.results[0].write_error
+
+
+def test_token_failure_fails_due_writes_without_patch_or_audit_and_step_completes():
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, token_error=ConnectionError("down")) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.status == rc.STEP_COMPLETED and run.results[0].write_status == rc.WRITE_FAILED
+    env.patch_mock.assert_not_called()
+    assert env.audited == []
+
+
+def test_one_failed_patch_never_stops_the_next_cases():
+    cohort = [_case("A", "a@x.com", 1), _case("B", "b@x.com", 2), _case("C", "c@x.com", 3), _case("D", "d@x.com", 4)]
+    profiles = {e: [_row("2026-12-01", email=e)] for e in ("a@x.com", "b@x.com", "c@x.com", "d@x.com")}
+    history = {eid: [_create_row("2026-11-23", eid=eid)] for eid in "ABCD"}
+    responses = {1: _err(403), 2: ConnectionError("reset"), 3: _err(500), 4: _ok(204)}
+
+    with _Env(cohort, profiles, history, responses=responses) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    statuses = {r.application_eid: r.write_status for r in run.results}
+    assert statuses == {"A": rc.WRITE_FAILED, "B": rc.WRITE_FAILED, "C": rc.WRITE_FAILED, "D": rc.WRITE_SUCCESS}
+    assert env.patch_mock.call_count == 4 and len(env.audited) == 4
+
+
+def test_unexpected_write_error_in_one_case_does_not_stop_the_next():
+    cohort = [_case("A", "a@x.com", 1), _case("B", "b@x.com", 2)]
+    profiles = {e: [_row("2026-12-01", email=e)] for e in ("a@x.com", "b@x.com")}
+    history = {eid: [_create_row("2026-11-23", eid=eid)] for eid in "AB"}
+    real = svc._patch_and_audit
+    calls = {"n": 0}
+
+    def flaky(*args):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise KeyError("boom")
+        return real(*args)
+
+    with _Env(cohort, profiles, history), patch.object(svc, "_patch_and_audit", side_effect=flaky):
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert [r.write_status for r in run.results] == [rc.WRITE_FAILED, rc.WRITE_SUCCESS]
+
+
+def test_unexpected_evaluation_error_in_one_case_does_not_stop_the_next():
     cohort = [_case("BOOM", "boom@x.com", 1), _case("OK", "ok@x.com", 2)]
-    profiles = {"boom@x.com": [_row()], "ok@x.com": [_row()]}
-    lookups = {"ok@x.com": _lookup("ok@x.com", [_assignment(2, "2026-11-23")])}
+    profiles = {"boom@x.com": [_row(email="boom@x.com")], "ok@x.com": [_row("2026-12-01", email="ok@x.com")]}
+    history = {"BOOM": [_create_row(eid="BOOM")], "OK": [_create_row("2026-11-23", eid="OK")]}
     real_select = svc.select_bob_record
     calls = {"n": 0}
 
@@ -697,51 +796,151 @@ def test_unexpected_error_in_one_case_does_not_stop_the_next():
             raise KeyError("unexpected row shape")
         return real_select(rows)
 
-    with _Env(cohort, profiles, lookups), patch.object(svc, "select_bob_record", side_effect=flaky_select):
-        run = svc.reconcile_bob_dates()
+    with _Env(cohort, profiles, history), patch.object(svc, "select_bob_record", side_effect=flaky_select):
+        run = svc.reconcile_bob_dates(RUN_ID)
 
     results = _by_eid(run)
-    assert results["BOOM"].result == rc.UNEXPECTED_ERROR
-    assert results["OK"].result == rc.NO_CHANGE
+    assert (results["BOOM"].result, results["BOOM"].write_status) == (rc.UNEXPECTED_ERROR, rc.WRITE_BLOCKED)
+    assert results["OK"].write_status == rc.WRITE_SUCCESS
 
 
-def test_results_carry_masked_email_only():
-    with _Env([_case("A", "jane@example.com", 1)], {}):
-        run = svc.reconcile_bob_dates()
+def test_hibob_source_unavailable_returns_step_status_without_writes():
+    cohort, profiles, history = _one_case()
 
-    assert run.results[0].email_masked == "j***@example.com"
-    assert "jane@example.com" not in repr(run.results[0])
+    with _Env(cohort, profiles, history, hibob_error=RuntimeError("no successful ETL run")) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.status == rc.STEP_BOB_SOURCE_UNAVAILABLE and "no successful ETL run" in run.error
+    env.patch_mock.assert_not_called()
 
 
-def test_repeated_runs_are_read_only_and_identical():
-    cohort = [_case("B", "start@x.com", 2)]
-    profiles = {"start@x.com": [_row("2026-11-30")]}
-    lookups = {"start@x.com": _lookup("start@x.com", [_assignment(2, "2026-11-23")])}
+def test_mixed_cohort_outcomes_and_only_update_required_cases_are_patched():
+    cohort = [
+        _case("SAME", "same@x.com", 1), _case("START", "start@x.com", 2), _case("NOBOB", "nobob@x.com", 3),
+        _case("AMBIG", "ambig@x.com", 4), _case("END", "end@x.com", 5), _case("NOSTART", "nostart@x.com", 6),
+        _case("NOHIST", "nohist@x.com", 7),
+    ]
+    profiles = {
+        "same@x.com": [_row("2026-11-23", email="same@x.com")],
+        "start@x.com": [_row("2026-11-30", email="start@x.com")],
+        "ambig@x.com": [_row(hibob_id="X1", email="ambig@x.com"), _row(hibob_id="X2", email="ambig@x.com", key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL)],
+        "end@x.com": [_row("2026-11-23", lwd="2027-06-30", email="end@x.com")],
+        "nostart@x.com": [_row(None, email="nostart@x.com")],
+        "nohist@x.com": [_row("2026-11-30", email="nohist@x.com")],
+    }
+    history = {eid: [_create_row("2026-11-23", eid=eid)] for eid in ("SAME", "START", "NOBOB", "AMBIG", "END", "NOSTART")}
 
-    with _Env(cohort, profiles, lookups):
-        first = svc.reconcile_bob_dates()
-        second = svc.reconcile_bob_dates()
+    with _Env(cohort, profiles, history) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
 
-    assert first.results[0].result == second.results[0].result == rc.START_UPDATE_REQUIRED
+    r = _by_eid(run)
+    assert (r["SAME"].result, r["SAME"].write_status) == (rc.NO_CHANGE, rc.WRITE_NOT_REQUIRED)
+    assert (r["START"].result, r["START"].write_status) == (rc.START_UPDATE_REQUIRED, rc.WRITE_SUCCESS)
+    assert (r["NOBOB"].result, r["NOBOB"].write_status) == (rc.BOB_PROFILE_NOT_FOUND, rc.WRITE_BLOCKED)
+    assert (r["AMBIG"].result, r["AMBIG"].write_status) == (rc.MATCH_AMBIGUOUS, rc.WRITE_BLOCKED)
+    assert (r["END"].result, r["END"].write_status) == (rc.END_UPDATE_REQUIRED, rc.WRITE_SUCCESS)
+    assert (r["NOSTART"].result, r["NOSTART"].write_status) == (rc.BOB_START_DATE_MISSING, rc.WRITE_BLOCKED)
+    assert (r["NOHIST"].result, r["NOHIST"].write_status) == (rc.LAST_SENT_STATE_INVALID, rc.WRITE_BLOCKED)
+    assert sorted(call.args[1]["findBy"]["caseId"] for call in env.patch_mock.call_args_list) == [2, 5]
+    env.hibob_mock.assert_called_once()  # one batched HiBob read
+    env.history_mock.assert_called_once()  # one batched audit-history read
+
+
+def test_repeated_run_after_success_is_no_change_from_replayed_history():
+    cohort, profiles, history = _one_case(start="2026-11-30")
+
+    with _Env(cohort, profiles, history) as env:
+        first = svc.reconcile_bob_dates(RUN_ID)
+
+    assert first.results[0].write_status == rc.WRITE_SUCCESS
+    history["A"].extend(dict(row, posted_at=_at(1), id=next(_ids)) for row in env.audited)  # what the DB would now hold
+
+    with _Env(cohort, profiles, history) as env2:
+        second = svc.reconcile_bob_dates(RUN_ID)
+
+    assert (second.results[0].result, second.results[0].write_status) == (rc.NO_CHANGE, rc.WRITE_NOT_REQUIRED)
+    env2.patch_mock.assert_not_called()
+
+
+def test_failed_patch_is_retried_next_run_because_state_did_not_advance():
+    cohort, profiles, history = _one_case(start="2026-11-30")
+
+    with _Env(cohort, profiles, history, responses={1013610: _err(500)}) as env:
+        svc.reconcile_bob_dates(RUN_ID)
+
+    history["A"].extend(dict(row, posted_at=_at(1), id=next(_ids)) for row in env.audited)  # a FAILED row
+
+    with _Env(cohort, profiles, history) as env2:
+        second = svc.reconcile_bob_dates(RUN_ID)
+
+    assert second.results[0].result == rc.START_UPDATE_REQUIRED and second.results[0].write_status == rc.WRITE_SUCCESS
 
 
 # ---------------------------------------------------------------------------
-# Obsolete heuristics removed + static no-write guarantees
+# Matching regression through the write path
 # ---------------------------------------------------------------------------
 
-def test_profile_classification_heuristic_is_gone():
-    for name in ("PROVISIONAL_NEW_HIRE_PROFILE", "EXISTING_EMPLOYEE_PROFILE", "PROFILE_CLASSIFICATION_UNKNOWN", "BENIVO_LOOKUP_SKIPPED_DRY_RUN", "UPDATE_REQUIRED"):
+def test_ambiguous_and_not_found_never_reach_benivo_even_with_writes_enabled():
+    cohort = [_case("AMB", "amb@x.com", 1), _case("NF", "nf@x.com", 2)]
+    profiles = {"amb@x.com": [_row(hibob_id="P1", key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL, email="amb@x.com"),
+                              _row(hibob_id="P2", key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL, email="amb@x.com")]}
+    history = {"AMB": [_create_row(eid="AMB")], "NF": [_create_row(eid="NF")]}
+
+    with _Env(cohort, profiles, history) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert [r.write_status for r in run.results] == [rc.WRITE_BLOCKED, rc.WRITE_BLOCKED]
+    env.token_mock.assert_not_called()
+    env.patch_mock.assert_not_called()
+
+
+def test_personal_email_case_recovers_through_private_email_pubTgzwS_shape():
+    cohort = [_case("pubTgzwS", "person@gmail.example", 21)]
+    profiles = {"person@gmail.example": [_row("2026-10-19", hibob_id="CORP", key=PRIVATE)]}
+    history = {"pubTgzwS": [_create_row("2026-10-12", eid="pubTgzwS")]}
+
+    with _Env(cohort, profiles, history) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    result = run.results[0]
+    assert result.bob_match_key == PRIVATE and result.selected_hibob_id == "CORP"
+    assert result.result == rc.START_UPDATE_REQUIRED and result.write_status == rc.WRITE_SUCCESS
+    assert env.patch_mock.call_args.args[1] == {"findBy": {"caseId": 21}, "data": {"startDateOfAssignment": "2026-10-19"}}
+
+
+def test_old_start_date_is_patched_for_existing_employee_pt6vwzwE_shape():
+    case = _case("pt6vwzwE", "person@personal.example", 15)
+    case["case_created_at"] = datetime(2026, 10, 15, tzinfo=timezone.utc)
+    profiles = {"person@personal.example": [_row("2025-02-03", hibob_id="3551", key=PRIVATE)]}
+    history = {"pt6vwzwE": [_create_row("2026-11-02", eid="pt6vwzwE")]}
+
+    with _Env([case], profiles, history) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.results[0].write_status == rc.WRITE_SUCCESS
+    assert env.patch_mock.call_args.args[1]["data"] == {"startDateOfAssignment": "2025-02-03"}  # not skipped, no End
+
+
+# ---------------------------------------------------------------------------
+# Obsolete paths removed + static guarantees
+# ---------------------------------------------------------------------------
+
+def test_obsolete_heuristics_and_live_benivo_codes_are_gone():
+    for name in ("PROVISIONAL_NEW_HIRE_PROFILE", "EXISTING_EMPLOYEE_PROFILE", "PROFILE_CLASSIFICATION_UNKNOWN", "BENIVO_LOOKUP_SKIPPED_DRY_RUN",
+                 "UPDATE_REQUIRED", "BENIVO_LOOKUP_FAILED", "BENIVO_USER_NOT_FOUND", "BENIVO_ASSIGNMENT_NOT_FOUND",
+                 "BENIVO_ASSIGNMENT_AMBIGUOUS", "BENIVO_START_DATE_MISSING", "BENIVO_DATE_UNEXPECTED_FORMAT", "WRITE_NOT_AUTHORIZED"):
         assert not hasattr(rc, name), name
+    for name in ("evaluate_benivo_side", "select_assignment", "_compare_with_live_benivo"):
+        assert not hasattr(svc, name), name
     source = inspect.getsource(svc).lower()
-    for fragment in ("classify_profile", "sentdate", "creationdatetime", "lifecyclestatus"):
+    for fragment in ("classify_profile", "sentdate", "creationdatetime", "lifecyclestatus", "get_user_assignments", "find_user_by_email"):
         assert fragment not in source, fragment
-    # Read-only observation: the step takes no dry-run switch at all.
-    assert list(inspect.signature(svc.reconcile_bob_dates).parameters) == []
+    assert list(inspect.signature(svc.reconcile_bob_dates).parameters) == ["run_id"]
 
 
-def test_compare_end_dates_treats_unparseable_benivo_end_as_present():
-    assert svc.compare_end_dates(None, None, benivo_end_present=True) == rc.COMPARISON_NO_BOB_END_DATE
-    assert svc.compare_end_dates(None, None, benivo_end_present=False) == rc.COMPARISON_SAME
+def test_compare_end_dates_null_bob_end():
+    assert svc.compare_end_dates(None, date(2027, 1, 1)) == rc.COMPARISON_NO_BOB_END_DATE
+    assert svc.compare_end_dates(None, None) == rc.COMPARISON_SAME
 
 
 def test_termination_date_is_never_used_as_end_date():
@@ -750,21 +949,18 @@ def test_termination_date_is_never_used_as_end_date():
     assert "raw_employee_lastdayofwork" in source
 
 
-def test_service_contains_no_write_paths():
+def test_only_write_path_is_the_audited_case_patch():
     source = inspect.getsource(svc)
-    for forbidden in ("update_case", "create_user", "requests.patch", "requests.put", "insert_post_log_row", "transaction(", "post_log_repository"):
+    assert "benivo_client.update_case(" in source and "post_log_repository.record_post_log_row(" in source
+    for forbidden in ("create_user", "requests.", "insert_post_log_row", "candidate_repository", "transaction("):
         assert forbidden not in source, forbidden
 
 
 def test_reconciliation_sql_is_select_only():
     from app.repositories import hibob_repository, reconciliation_repository
 
-    for sql in (reconciliation_repository.COHORT_SQL, hibob_repository.PROFILES_BY_EMAIL_SQL):
+    for sql in (reconciliation_repository.COHORT_SQL, reconciliation_repository.DATE_HISTORY_SQL, hibob_repository.PROFILES_BY_EMAIL_SQL):
         upper = sql.upper()
         assert upper.strip().startswith(("SELECT", "WITH"))
         for keyword in ("INSERT ", "UPDATE ", "DELETE ", "MERGE ", "TRUNCATE ", "ALTER ", "DROP "):
             assert keyword not in upper, keyword
-
-
-def test_write_authorization_constant_is_explicitly_negative():
-    assert "NOT AUTHORIZED" in rc.WRITE_NOT_AUTHORIZED

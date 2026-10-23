@@ -25,6 +25,7 @@ from app.models import bob_reconciliation as rc
 from app.models.domain import (
     ACTION_CREATE_USER,
     ACTION_UPDATE_CASE,
+    POSTING_RESULT_ACTIONS,
     EXCLUDED_MOBILITY_SUPPORT,
     MOBILITY_WORKFLOW_STATE,
     NO_LONGER_ELIGIBLE,
@@ -114,7 +115,7 @@ _SEMANTIC_STRING_VALUES = {
     "MISSING": "warning",
     "FAILED": "error",
     "POST_FAILED": "error",
-    # HiBob date reconciliation (read-only) result/comparison values.
+    # HiBob date reconciliation result/comparison/write values ("SUCCESS"/"FAILED" above also cover write_status).
     rc.NO_CHANGE: "success",
     rc.MATCH_SELECTED: "success",
     rc.COMPARISON_SAME: "success",
@@ -129,13 +130,11 @@ _SEMANTIC_STRING_VALUES = {
     rc.MATCH_KEY_MISSING: "error",
     rc.BOB_START_DATE_INVALID: "error",
     rc.BOB_END_DATE_INVALID: "error",
-    rc.BENIVO_LOOKUP_FAILED: "error",
-    rc.BENIVO_USER_NOT_FOUND: "error",
-    rc.BENIVO_ASSIGNMENT_NOT_FOUND: "error",
-    rc.BENIVO_ASSIGNMENT_AMBIGUOUS: "error",
-    rc.BENIVO_START_DATE_MISSING: "error",
-    rc.BENIVO_DATE_UNEXPECTED_FORMAT: "error",
+    rc.LAST_SENT_STATE_INVALID: "error",
     rc.UNEXPECTED_ERROR: "error",
+    rc.WRITE_DRY_RUN: "info",
+    rc.WRITE_BLOCKED: "info",
+    rc.WRITE_AUDIT_FAILED: "error",
 }
 
 # Boolean columns where the semantic meaning of True/False depends on the
@@ -167,11 +166,13 @@ _KEY_KPI_LABELS = {
 _THIN_SIDE = Side(style="thin", color=COLOR_BORDER)
 _THIN_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
 
-# "Bob Date Reconciliation" sheet (read-only observation, see
-# bob_reconciliation_service.py). Masked email + application_eid only --
-# no candidate or HiBob names. "write_authorization" is always
-# WRITE_NOT_AUTHORIZED: *_UPDATE_REQUIRED here is a comparison result,
-# never a statement that a Benivo write is permitted.
+# "Bob Date Reconciliation" sheet (see bob_reconciliation_service.py).
+# Masked email + application_eid only -- no candidate or HiBob names.
+# last_sent_* are the dates THIS automation last successfully sent (rebuilt
+# from benivo.post_log), NOT a live Benivo read. "result" is the comparison
+# (*_UPDATE_REQUIRED = Bob differs); "write_status" is what happened about
+# it (DISABLED / DRY_RUN = would have sent patch_fields; SUCCESS / FAILED /
+# AUDIT_FAILED = a real PATCH was attempted).
 BOB_RECONCILIATION_COLUMNS = [
     "application_eid",
     "email_masked",
@@ -185,13 +186,19 @@ BOB_RECONCILIATION_COLUMNS = [
     "selected_hibob_id",
     "selected_bob_start_date",
     "selected_bob_last_working_day",
-    "benivo_start_date",
-    "benivo_end_date",
+    "last_sent_start_date",
+    "last_sent_end_date",
+    "last_sent_source_action",
+    "last_sent_at",
     "start_comparison",
     "end_comparison",
     "result",
     "error_reason",
-    "write_authorization",
+    "write_enabled",
+    "write_status",
+    "patch_fields",
+    "http_status_code",
+    "write_error",
     "checked_at",
 ]
 
@@ -441,14 +448,6 @@ def _excel_safe(value: Any) -> Any:
 
 
 _BOB_DATE_PROBLEM_RESULTS = {rc.BOB_START_DATE_MISSING, rc.BOB_START_DATE_INVALID, rc.BOB_END_DATE_INVALID}
-_BENIVO_LOOKUP_FAILURE_RESULTS = {
-    rc.BENIVO_LOOKUP_FAILED,
-    rc.BENIVO_USER_NOT_FOUND,
-    rc.BENIVO_ASSIGNMENT_NOT_FOUND,
-    rc.BENIVO_ASSIGNMENT_AMBIGUOUS,
-    rc.BENIVO_START_DATE_MISSING,
-    rc.BENIVO_DATE_UNEXPECTED_FORMAT,
-}
 _OTHER_RECONCILIATION_FAILURE_RESULTS = {rc.MATCH_KEY_MISSING, rc.UNEXPECTED_ERROR}
 
 
@@ -467,13 +466,19 @@ def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[st
             "selected_hibob_id": r.selected_hibob_id,
             "selected_bob_start_date": r.selected_bob_start_date,
             "selected_bob_last_working_day": r.selected_bob_last_working_day,
-            "benivo_start_date": r.benivo_start_date,
-            "benivo_end_date": r.benivo_end_date,
+            "last_sent_start_date": r.last_sent_start_date,
+            "last_sent_end_date": r.last_sent_end_date,
+            "last_sent_source_action": r.last_sent_source_action,
+            "last_sent_at": _excel_safe(r.last_sent_at),
             "start_comparison": r.start_comparison,
             "end_comparison": r.end_comparison,
             "result": r.result,
             "error_reason": r.error_reason,
-            "write_authorization": rc.WRITE_NOT_AUTHORIZED,
+            "write_enabled": run.write_mode == rc.WRITE_MODE_ENABLED,
+            "write_status": r.write_status,
+            "patch_fields": r.patch_fields,
+            "http_status_code": r.http_status_code,
+            "write_error": r.write_error,
             "checked_at": _excel_safe(r.checked_at),
         }
         for r in run.results
@@ -482,7 +487,7 @@ def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[st
 
 def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> List[Any]:
     """Executive Summary section. None = the step did not run in this execution (report/post commands)."""
-    rows: List[Any] = [("HiBob Date Reconciliation (read-only)", SECTION_HEADER)]
+    rows: List[Any] = [("HiBob Date Reconciliation", SECTION_HEADER)]
 
     if run is None:
         rows.append(("Reconciliation Status", "N/A (not run this execution)"))
@@ -494,10 +499,13 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
 
     rows.append(("Reconciliation Status", run.status if not run.error else f"{run.status} -- {run.error}"))
     rows.append(("Reconciliation Go-Live", _excel_safe(run.go_live_at) if run.go_live_at else "N/A"))
+    rows.append(("Reconciliation Write Mode", _BOB_WRITE_MODE_LABELS.get(run.write_mode, run.write_mode or "N/A")))
 
     counts: Dict[str, int] = {}
+    write_counts: Dict[str, int] = {}
     for r in run.results:
         counts[r.result] = counts.get(r.result, 0) + 1
+        write_counts[r.write_status] = write_counts.get(r.write_status, 0) + 1
 
     def count_of(*codes: str) -> int:
         return sum(counts.get(code, 0) for code in codes)
@@ -506,16 +514,27 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
     rows.extend([
         ("Cases In Reconciliation Scope", total),
         ("No Change", _count_with_pct(count_of(rc.NO_CHANGE), total)),
-        ("Start Update Required (NOT written)", _count_with_pct(count_of(rc.START_UPDATE_REQUIRED), total)),
-        ("End Update Required (NOT written)", _count_with_pct(count_of(rc.END_UPDATE_REQUIRED), total)),
-        ("Both Updates Required (NOT written)", _count_with_pct(count_of(rc.BOTH_UPDATE_REQUIRED), total)),
+        ("Start Update Required", _count_with_pct(count_of(rc.START_UPDATE_REQUIRED), total)),
+        ("End Update Required", _count_with_pct(count_of(rc.END_UPDATE_REQUIRED), total)),
+        ("Both Updates Required", _count_with_pct(count_of(rc.BOTH_UPDATE_REQUIRED), total)),
         ("Bob Profile Not Found", _count_with_pct(count_of(rc.BOB_PROFILE_NOT_FOUND), total)),
         ("Bob Date Missing/Invalid", _count_with_pct(count_of(*_BOB_DATE_PROBLEM_RESULTS), total)),
         ("Ambiguous Bob Match", _count_with_pct(count_of(rc.MATCH_AMBIGUOUS), total)),
-        ("Benivo Lookup Failures", _count_with_pct(count_of(*_BENIVO_LOOKUP_FAILURE_RESULTS), total)),
+        ("Last Sent State Invalid", _count_with_pct(count_of(rc.LAST_SENT_STATE_INVALID), total)),
         ("Other Reconciliation Failures", _count_with_pct(count_of(*_OTHER_RECONCILIATION_FAILURE_RESULTS), total)),
+        ("Date PATCH Succeeded", _count_with_pct(write_counts.get(rc.WRITE_SUCCESS, 0), total)),
+        ("Date PATCH Failed", _count_with_pct(write_counts.get(rc.WRITE_FAILED, 0) + write_counts.get(rc.WRITE_AUDIT_FAILED, 0), total)),
+        ("Date PATCH Not Sent (write disabled/dry run)", _count_with_pct(
+            write_counts.get(rc.WRITE_DISABLED, 0) + write_counts.get(rc.WRITE_DRY_RUN, 0), total)),
     ])
     return rows
+
+
+_BOB_WRITE_MODE_LABELS = {
+    rc.WRITE_MODE_ENABLED: "ENABLED (Benivo Case dates are PATCHed)",
+    rc.WRITE_MODE_DISABLED: "DISABLED (HIBOB_RECONCILIATION_WRITE_ENABLED not true -- nothing sent)",
+    rc.WRITE_MODE_DRY_RUN: "DRY RUN (BENIVO_DRY_RUN not false -- nothing sent)",
+}
 
 
 def _candidate_name(candidate: Dict[str, Any]) -> Optional[str]:
@@ -1136,18 +1155,20 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "actually happened this run, read from the permanent audit log. Pending Office Mapping / Pending "
             "Recruiter Review / Excluded - Benivo Scope / Country Data Warnings: exception lists needing "
             "attention (only appear when non-empty). Go-Live Status: where each candidate sits relative to the "
-            "production go-live cutover. Bob Date Reconciliation: read-only comparison of HiBob Start Date "
-            "and Last Working Day against Benivo (only present when that step ran).",
+            "production go-live cutover. Bob Date Reconciliation: HiBob Start Date and Last Working Day "
+            "against the dates last sent to Benivo, and any Case date PATCH made (only present when that step ran).",
         ),
         (
-            "Bob Date Reconciliation (read-only)",
-            "For Benivo cases created by this automation at or after the reconciliation go-live, the person's "
+            "Bob Date Reconciliation",
+            "For Benivo cases created by this automation at or after the reconciliation go-live, the "
             "HiBob person is found by exact email: root email first, personal (private) email only when no root "
             "email matches (bob_match_key = ROOT_EMAIL / PRIVATE_EMAIL); the row with the LATEST Start Date is selected. "
-            "Its Start Date and its own Last Working Day are compared with the live Benivo assignment Start and "
-            "End Date. NOTHING is written to Benivo or HiBob: START/END/BOTH_UPDATE_REQUIRED only mean the dates "
-            "differ. A missing HiBob Last Working Day never means \"clear the Benivo End Date\" "
-            "(NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (more than one HiBob profile for the email -- "
+            "Its Start Date and its own Last Working Day are compared with the dates this automation LAST SENT to "
+            "Benivo (last_sent_*, rebuilt from our own audit log -- Benivo itself is not read, so a manual edit made "
+            "directly in Benivo is not visible here). START/END/BOTH_UPDATE_REQUIRED mean Bob differs; write_status "
+            "says what happened: DISABLED / DRY_RUN = nothing sent (patch_fields shows what would be), SUCCESS / "
+            "FAILED = a real Case PATCH carrying only the changed dates. A missing HiBob Last Working Day never means "
+            "\"clear the Benivo End Date\" (NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (more than one HiBob profile for the email -- "
             "error_reason MULTIPLE_ROOT_PROFILES / MULTIPLE_PRIVATE_PROFILES / CROSS_KEY_CONFLICT -- or rows tied on the "
             "latest Start Date but disagreeing on Last Working Day) are skipped and re-checked on the next run.",
         ),
@@ -1282,11 +1303,12 @@ def generate_reports(
     bob_reconciliation: Optional[rc.BobReconciliationRun] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """
-    bob_reconciliation is the read-only HiBob date-reconciliation step's
-    in-memory outcome for THIS execution (only "app.main run" produces one
-    -- there is deliberately no persisted reconciliation audit yet, since
-    nothing is written). None/DISABLED adds only a one-line Executive
-    Summary status and no sheet, so every existing sheet is unchanged.
+    bob_reconciliation is the HiBob date-reconciliation step's in-memory
+    outcome for THIS execution (only "app.main run" produces one). Its real
+    Case PATCHes are audited in benivo.post_log as UPDATE_BOB_DATES, which
+    the Posting Results sheet deliberately excludes. None/DISABLED adds only
+    a one-line Executive Summary status and no sheet, so every existing
+    sheet is unchanged.
 
     Build the operational Excel report from the current synchronized/classified
     data plus this run's selection. Must be called AFTER
@@ -1499,7 +1521,11 @@ def generate_reports(
     # Posting Results: queried directly from benivo.post_log by run_id --
     # never from an in-memory result list. Empty for a dry run (nothing was
     # ever written under this run_id).
-    post_log_rows = post_log_repository.get_post_log_rows_for_run(run_id)
+    # The query already returns only POSTING_RESULT_ACTIONS; re-filtered here so
+    # a HiBob UPDATE_BOB_DATES audit row can never surface as a "posting".
+    post_log_rows = [
+        row for row in post_log_repository.get_post_log_rows_for_run(run_id) if row["action"] in POSTING_RESULT_ACTIONS
+    ]
     grouped_post_log = _group_post_log_rows_by_candidate(post_log_rows)
     posting_results_rows = [
         _build_posting_results_row(application_eid, actions, candidates_by_eid)
