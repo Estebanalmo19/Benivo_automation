@@ -326,9 +326,10 @@ hibob_fields_live_20260722.json`) and real data:
 
 | Purpose | Column | HiBob field | Format |
 |---|---|---|---|
-| match key | `raw_root_email` | `root.email` | exact, trimmed, case-insensitive -- never names |
+| match key 1 | `raw_root_email` | `root.email` | exact, trimmed, case-insensitive -- never names |
+| match key 2 (fallback) | `raw_home_privateemail` | `home.privateEmail` ("Personal email") | exact, trimmed, case-insensitive; NOT unique (2026-10-23: 18 values shared by 2 profiles each) |
 | stable id | `hibob_root_id` | `root.id` | unique |
-| Start Date | `raw_work_startdate` | `work.startDate` ("Start date", type date) | `YYYY-MM-DD` |
+| Start Date | `raw_work_startdate` | `work.startDate` ("Start date", type date) | `YYYY-MM-DD`. Moves on a relocation/transfer (confirmed by Stefania); `work.originalStartDate` keeps the first company start and is never used |
 | End Date | `raw_employee_lastdayofwork` | `employee.lastDayOfWork` ("Last day of work", type date) | `YYYY-MM-DD` (100% ISO; `hr_*` twin is the same date as `DD/MM/YYYY`; distinct from `internal.terminationDate`) |
 
 Employee/lifecycle status is not read and never gates anything.
@@ -340,7 +341,28 @@ deletes profiles HiBob stops returning (2026-10-20: 23,821 current rows +
 selection. Stale rows are counted in diagnostics. If no successful run is
 recorded, the step fails closed (`BOB_SOURCE_UNAVAILABLE`).
 
-**Bob record selection** (`select_bob_record()`), deterministic:
+**Bob identity** (`resolve_bob_identity()`). People created in Jobvite/Benivo
+with a personal email often have a corporate HiBob root email, so private
+email is a fallback. Decisions use CURRENT rows only and DISTINCT
+`hibob_root_id`:
+1. root email -> exactly one profile: `bob_match_key = ROOT_EMAIL`, unless
+   the same email is the private email of a DIFFERENT current profile ->
+   `MATCH_AMBIGUOUS` (`error_reason = CROSS_KEY_CONFLICT`). More than one
+   root profile -> `MATCH_AMBIGUOUS` (`MULTIPLE_ROOT_PROFILES`).
+2. only when root has zero matches: private email -> exactly one profile:
+   `PRIVATE_EMAIL`; more than one -> `MATCH_AMBIGUOUS`
+   (`MULTIPLE_PRIVATE_PROFILES`).
+3. neither -> `BOB_PROFILE_NOT_FOUND`.
+
+Several rows of the SAME profile are not identity ambiguity -- the
+selection below handles them. No names, no fuzzy matching, no generated
+corporate addresses. A Start Date older than the Benivo case is valid (an
+existing employee can enter Mobility later -- Mihai, e.g. pt6vwzwE). Cohort
+impact 2026-10-23 (39 cases from 2026-09-09): root only 28 matched -> root +
+private 33, 0 ambiguous, 6 not found.
+
+**Bob record selection** (`select_bob_record()`, over the identified key's
+rows), deterministic:
 1. blank email -> `MATCH_KEY_MISSING`; no current rows -> `BOB_PROFILE_NOT_FOUND`.
 2. rows with a valid Start Date compete. Blank/malformed ones are counted
    but never selected. None valid -> `BOB_START_DATE_INVALID` (any

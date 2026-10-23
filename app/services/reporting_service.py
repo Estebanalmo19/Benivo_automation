@@ -178,6 +178,7 @@ BOB_RECONCILIATION_COLUMNS = [
     "benivo_assignment_id",
     "case_created_at",
     "match_status",
+    "bob_match_key",
     "bob_records_found",
     "bob_records_without_valid_start",
     "bob_stale_records_ignored",
@@ -459,6 +460,7 @@ def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[st
             "benivo_assignment_id": r.benivo_assignment_id,
             "case_created_at": _excel_safe(r.case_created_at),
             "match_status": r.match_status,
+            "bob_match_key": r.bob_match_key,
             "bob_records_found": r.bob_records_found,
             "bob_records_without_valid_start": r.bob_records_without_valid_start,
             "bob_stale_records_ignored": r.bob_stale_records_ignored,
@@ -1140,12 +1142,14 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
         (
             "Bob Date Reconciliation (read-only)",
             "For Benivo cases created by this automation at or after the reconciliation go-live, the person's "
-            "current HiBob profiles are found by exact email and the one with the LATEST Start Date is selected. "
+            "HiBob person is found by exact email: root email first, personal (private) email only when no root "
+            "email matches (bob_match_key = ROOT_EMAIL / PRIVATE_EMAIL); the row with the LATEST Start Date is selected. "
             "Its Start Date and its own Last Working Day are compared with the live Benivo assignment Start and "
             "End Date. NOTHING is written to Benivo or HiBob: START/END/BOTH_UPDATE_REQUIRED only mean the dates "
             "differ. A missing HiBob Last Working Day never means \"clear the Benivo End Date\" "
-            "(NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (profiles tied on the latest Start Date "
-            "but disagreeing on Last Working Day) are skipped and re-checked on the next run.",
+            "(NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (more than one HiBob profile for the email -- "
+            "error_reason MULTIPLE_ROOT_PROFILES / MULTIPLE_PRIVATE_PROFILES / CROSS_KEY_CONFLICT -- or rows tied on the "
+            "latest Start Date but disagreeing on Last Working Day) are skipped and re-checked on the next run.",
         ),
         (
             "Statuses",

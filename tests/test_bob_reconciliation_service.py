@@ -24,8 +24,9 @@ def _case(eid, email, assignment_id):
     }
 
 
-def _row(start="2026-11-23", lwd=None, hibob_id=None, current=True, email="jane@x.com"):
+def _row(start="2026-11-23", lwd=None, hibob_id=None, current=True, email="jane@x.com", key=rc.BOB_MATCH_KEY_ROOT_EMAIL):
     return {
+        "match_key": key,
         "match_email": email,
         "hibob_root_id": hibob_id or str(next(_ids)),
         "raw_work_startdate": start,
@@ -230,6 +231,157 @@ def test_bob_side_normalizes_email_case_and_whitespace():
 
 
 # ---------------------------------------------------------------------------
+# Identity -- root email, then private email fallback, fail closed on doubt
+# ---------------------------------------------------------------------------
+
+ROOT, PRIVATE = rc.BOB_MATCH_KEY_ROOT_EMAIL, rc.BOB_MATCH_KEY_PRIVATE_EMAIL
+
+
+def _bob(email, rows):
+    return svc.evaluate_bob_side(_case("A", email, 1), {svc.normalize_email(email): rows}, GO_LIVE)
+
+
+def test_single_root_email_match():
+    result, selection = _bob("jane@x.com", [_row(hibob_id="R")])
+    assert result.result is None and result.bob_match_key == ROOT and result.selected_hibob_id == "R"
+    assert selection.row["hibob_root_id"] == "R"
+
+
+def test_root_email_match_is_normalized_for_case_and_whitespace():
+    profiles = {"jane@x.com": [_row(hibob_id="R")]}
+    result, _ = svc.evaluate_bob_side(_case("A", "  JANE@X.com\t", 1), profiles, GO_LIVE)
+    assert result.bob_match_key == ROOT and result.selected_hibob_id == "R"
+
+
+def test_private_fallback_used_when_root_has_zero_matches():
+    result, _ = _bob("jane@gmail.com", [_row(hibob_id="P", key=PRIVATE)])
+    assert result.result is None and result.bob_match_key == PRIVATE and result.selected_hibob_id == "P"
+
+
+def test_private_email_match_is_normalized_for_case_and_whitespace():
+    profiles = {"jane@gmail.com": [_row(hibob_id="P", key=PRIVATE, email="jane@gmail.com")]}
+    result, _ = svc.evaluate_bob_side(_case("A", " Jane@GMAIL.com ", 1), profiles, GO_LIVE)
+    assert result.bob_match_key == PRIVATE and result.selected_hibob_id == "P"
+
+
+def test_private_rows_never_compete_when_root_uniquely_matches():
+    # The private row is a different (older-starting) row of the SAME person: root rows alone are selected from.
+    rows = [_row("2026-11-23", hibob_id="R"), _row("2027-01-01", hibob_id="R", key=PRIVATE)]
+    result, _ = _bob("jane@x.com", rows)
+    assert result.result is None and result.bob_match_key == ROOT and result.selected_hibob_id == "R"
+    assert result.selected_bob_start_date == "2026-11-23" and result.bob_records_found == 1
+
+
+def test_root_and_private_on_same_profile_reports_root_email():
+    rows = [_row(hibob_id="SAME"), _row(hibob_id="SAME", key=PRIVATE)]
+    result, _ = _bob("jane@x.com", rows)
+    assert result.bob_match_key == ROOT and result.selected_hibob_id == "SAME" and result.error_reason is None
+
+
+def test_root_and_private_on_different_profiles_is_cross_key_conflict():
+    rows = [_row(hibob_id="A"), _row(hibob_id="B", key=PRIVATE)]
+    result, selection = _bob("jane@x.com", rows)
+    assert result.result == result.match_status == rc.MATCH_AMBIGUOUS and selection is None
+    assert result.error_reason == rc.AMBIGUITY_CROSS_KEY_CONFLICT
+    assert result.bob_match_key is None and result.selected_hibob_id is None and result.bob_records_found == 2
+
+
+def test_stale_private_profile_does_not_create_a_cross_key_conflict():
+    rows = [_row(hibob_id="A"), _row(hibob_id="B", key=PRIVATE, current=False)]
+    result, _ = _bob("jane@x.com", rows)
+    assert result.result is None and result.bob_match_key == ROOT and result.selected_hibob_id == "A"
+
+
+def test_more_than_one_private_profile_is_ambiguous():
+    rows = [_row(hibob_id="P1", key=PRIVATE), _row(hibob_id="P2", key=PRIVATE)]
+    result, selection = _bob("jane@gmail.com", rows)
+    assert result.result == rc.MATCH_AMBIGUOUS and selection is None
+    assert result.error_reason == rc.AMBIGUITY_MULTIPLE_PRIVATE_PROFILES and result.bob_match_key is None
+
+
+def test_more_than_one_root_profile_is_ambiguous():
+    rows = [_row("2021-09-21", hibob_id="R1"), _row("2026-11-23", hibob_id="R2")]
+    result, selection = _bob("jane@x.com", rows)
+    assert result.result == rc.MATCH_AMBIGUOUS and selection is None
+    assert result.error_reason == rc.AMBIGUITY_MULTIPLE_ROOT_PROFILES and result.bob_records_found == 2
+
+
+def test_multiple_rows_of_the_same_person_are_not_identity_ambiguity():
+    rows = [_row("2021-09-21", lwd="2026-10-31", hibob_id="P"), _row("2026-11-23", hibob_id="P")]
+    result, selection = _bob("jane@x.com", rows)
+    assert result.result is None and result.bob_match_key == ROOT
+    assert selection.start_date == date(2026, 11, 23) and selection.end_date is None
+
+
+def test_blank_or_null_email_never_matches_a_blank_private_email():
+    # The repository never queries blank emails; a blank case email is MATCH_KEY_MISSING before any lookup.
+    for blank in ("", "   ", None):
+        result, selection = svc.evaluate_bob_side(_case("A", blank, 1), {"": [_row(key=PRIVATE, email="")]}, GO_LIVE)
+        assert result.result == rc.MATCH_KEY_MISSING and selection is None and result.bob_match_key is None
+
+
+def test_stale_root_row_is_ignored_and_private_fallback_applies():
+    rows = [_row(hibob_id="OLD", current=False), _row(hibob_id="P", key=PRIVATE)]
+    result, _ = _bob("jane@x.com", rows)
+    assert result.bob_match_key == PRIVATE and result.selected_hibob_id == "P"
+
+
+def test_stale_private_row_is_ignored():
+    result, selection = _bob("jane@gmail.com", [_row(hibob_id="P", key=PRIVATE, current=False)])
+    assert result.result == rc.BOB_PROFILE_NOT_FOUND and selection is None and result.bob_stale_records_ignored == 1
+
+
+def test_stale_rows_only_under_either_key_is_not_found_and_counted_once():
+    rows = [_row(hibob_id="OLD", current=False), _row(hibob_id="OLD", key=PRIVATE, current=False),
+            _row(hibob_id="GONE", key=PRIVATE, current=False)]
+    result, selection = _bob("jane@x.com", rows)
+    assert result.result == rc.BOB_PROFILE_NOT_FOUND and selection is None
+    assert result.bob_stale_records_ignored == 2 and result.bob_match_key is None
+
+
+def test_not_found_when_neither_key_matches():
+    result, selection = _bob("nobody@x.com", [])
+    assert result.result == rc.BOB_PROFILE_NOT_FOUND and selection is None and result.bob_match_key is None
+
+
+def test_private_match_keeps_latest_start_and_same_row_last_working_day():
+    rows = [_row("2024-01-15", lwd="2025-12-31", hibob_id="P", key=PRIVATE),
+            _row("2026-08-04", lwd="2027-08-03", hibob_id="P", key=PRIVATE)]
+    result, _ = _bob("jane@gmail.com", rows)
+    assert result.bob_match_key == PRIVATE
+    assert result.selected_bob_start_date == "2026-08-04" and result.selected_bob_last_working_day == "2027-08-03"
+
+
+def test_existing_employee_with_old_start_date_is_valid_pt6vwzwE_shape():
+    # Existing employee entering Mobility later: a 2025 Start Date for a 2026 case is NOT skipped.
+    case = _case("pt6vwzwE", "person@personal.example", 15)
+    case["case_created_at"] = datetime(2026, 10, 15, tzinfo=timezone.utc)
+    profiles = {"person@personal.example": [_row("2025-02-03", hibob_id="3551", key=PRIVATE)]}
+    result, selection = svc.evaluate_bob_side(case, profiles, GO_LIVE)
+    assert result.result is None and selection.status == rc.MATCH_SELECTED
+    assert result.bob_match_key == PRIVATE and result.selected_bob_start_date == "2025-02-03"
+    assert result.selected_bob_last_working_day is None
+
+
+def test_personal_email_case_recovers_through_private_email_pubTgzwS_shape():
+    cohort = [_case("pubTgzwS", "person@gmail.example", 21)]
+    profiles = {"person@gmail.example": [_row("2026-10-19", hibob_id="CORP", key=PRIVATE)]}
+    lookups = {"person@gmail.example": _lookup("person@gmail.example", [_assignment(21, "2026-10-12")])}
+
+    with _Env(cohort, profiles, lookups):
+        run = svc.reconcile_bob_dates()
+
+    result = run.results[0]
+    assert result.bob_match_key == PRIVATE and result.selected_hibob_id == "CORP"
+    assert result.selected_bob_start_date == "2026-10-19" and result.result == rc.START_UPDATE_REQUIRED
+
+
+def test_original_start_date_is_never_read():
+    source = inspect.getsource(svc).lower() + svc.hibob_repository.PROFILES_BY_EMAIL_SQL.lower()
+    assert "originalstartdate" not in source.replace("work.originalstartdate is never used", "")
+
+
+# ---------------------------------------------------------------------------
 # Comparison -- Start, End and combined results
 # ---------------------------------------------------------------------------
 
@@ -266,7 +418,7 @@ def test_null_bob_end_never_marks_benivo_end_for_clearing():
 
 
 def test_latest_start_is_compared_with_current_benivo_value():
-    rows = [_row("2022-03-01", lwd="2026-10-31"), _row("2026-11-23")]
+    rows = [_row("2022-03-01", lwd="2026-10-31", hibob_id="P"), _row("2026-11-23", hibob_id="P")]
     result = _evaluate(rows, _assignment(500, "2026-11-23T00:00:00+01:00"))
     assert result.selected_bob_start_date == "2026-11-23" and result.result == rc.NO_CHANGE
 
@@ -436,14 +588,14 @@ def test_mixed_cohort_is_candidate_isolated_and_never_writes():
     profiles = {
         "same@x.com": [_row("2026-11-23")],
         "start@x.com": [_row("2026-11-30")],
-        "ambig@x.com": [_row("2026-11-23", lwd="2027-01-31"), _row("2026-11-23", lwd="2027-02-28")],
+        "ambig@x.com": [_row("2026-11-23", lwd="2027-01-31", hibob_id="AMB"), _row("2026-11-23", lwd="2027-02-28", hibob_id="AMB")],
         "httpfail@x.com": [_row()],
         "raises@x.com": [_row()],
         "end@x.com": [_row("2026-11-23", lwd="2027-06-30")],
         "both@x.com": [_row("2026-11-30", lwd="2027-06-30")],
         "nostart@x.com": [_row(None)],
         "badstart@x.com": [_row("23/11/2026")],
-        "multi@x.com": [_row("2021-09-21", lwd="2026-10-31"), _row("2026-11-23", lwd=None)],
+        "multi@x.com": [_row("2021-09-21", lwd="2026-10-31", hibob_id="MULTI"), _row("2026-11-23", lwd=None, hibob_id="MULTI")],
     }
     lookups = {
         "same@x.com": _lookup("same@x.com", [_assignment(1, "2026-11-23T00:00:00+01:00")]),

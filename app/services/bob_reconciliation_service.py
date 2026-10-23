@@ -10,11 +10,26 @@ dates is unconfirmed.
 
 Confirmed business rules (Mihai, 2026-10-20):
   - Start Date = the LATEST valid work.startDate among the CURRENT HiBob
-    profiles matching the person's exact normalized email.
+    rows of the identified person. work.startDate moves on a
+    relocation/transfer; work.originalStartDate is never used. A Start
+    Date older than the Benivo case is valid (an existing employee can
+    enter Mobility later).
   - End Date   = employee.lastDayOfWork of that SAME selected profile.
   - A null Bob End Date is never a request to clear Benivo's End Date.
 
-Bob record selection (select_bob_record()), fully deterministic:
+Bob identity (resolve_bob_identity()), exact normalized email only, over
+CURRENT-extract rows, decided on DISTINCT hibob_root_id:
+  1. root email matches exactly one profile        -> ROOT_EMAIL, unless the
+     same email is the private email of a DIFFERENT current profile
+                                                   -> MATCH_AMBIGUOUS (CROSS_KEY_CONFLICT)
+     root email matches more than one profile      -> MATCH_AMBIGUOUS (MULTIPLE_ROOT_PROFILES)
+  2. only when root has zero matches: private email matches exactly one
+     profile -> PRIVATE_EMAIL; more than one       -> MATCH_AMBIGUOUS (MULTIPLE_PRIVATE_PROFILES)
+  3. neither                                       -> BOB_PROFILE_NOT_FOUND
+Private email is NOT unique in HiBob, so these checks never assume it is.
+
+Bob record selection (select_bob_record()) over the identified key's rows,
+fully deterministic:
   1. blank email                                   -> MATCH_KEY_MISSING
   2. only current-extract rows participate (rows HiBob no longer returns
      are counted as stale and ignored); none left  -> BOB_PROFILE_NOT_FOUND
@@ -187,6 +202,50 @@ def select_bob_record(rows: List[Dict[str, Any]]) -> BobSelection:
     return selection
 
 
+# --- Bob identity resolution --------------------------------------------------------------
+
+@dataclass
+class BobIdentity:
+    match_key: Optional[str] = None  # set iff exactly one HiBob person was identified
+    rows: Optional[List[Dict[str, Any]]] = None  # that key's rows (current + stale) for select_bob_record()
+    status: Optional[str] = None  # MATCH_AMBIGUOUS / BOB_PROFILE_NOT_FOUND when unresolved
+    ambiguity_reason: Optional[str] = None
+    profiles_found: int = 0  # distinct current profiles behind an ambiguity
+    stale_records_ignored: int = 0
+
+
+def _current_profile_ids(rows: List[Dict[str, Any]]) -> set:
+    return {row.get("hibob_root_id") for row in rows if row.get("in_latest_extract") is True}
+
+
+def resolve_bob_identity(rows: List[Dict[str, Any]]) -> BobIdentity:
+    """Root email first, private email only when root has zero current matches; fail closed on any doubt. See the module docstring."""
+    root_rows = [row for row in rows if row.get("match_key") == rc.BOB_MATCH_KEY_ROOT_EMAIL]
+    private_rows = [row for row in rows if row.get("match_key") == rc.BOB_MATCH_KEY_PRIVATE_EMAIL]
+    root_ids = _current_profile_ids(root_rows)
+    private_ids = _current_profile_ids(private_rows)
+
+    if len(root_ids) > 1:
+        return BobIdentity(status=rc.MATCH_AMBIGUOUS, ambiguity_reason=rc.AMBIGUITY_MULTIPLE_ROOT_PROFILES, profiles_found=len(root_ids))
+
+    if root_ids:
+        if private_ids - root_ids:
+            return BobIdentity(
+                status=rc.MATCH_AMBIGUOUS, ambiguity_reason=rc.AMBIGUITY_CROSS_KEY_CONFLICT, profiles_found=len(root_ids | private_ids)
+            )
+        return BobIdentity(match_key=rc.BOB_MATCH_KEY_ROOT_EMAIL, rows=root_rows)
+
+    if len(private_ids) > 1:
+        return BobIdentity(status=rc.MATCH_AMBIGUOUS, ambiguity_reason=rc.AMBIGUITY_MULTIPLE_PRIVATE_PROFILES, profiles_found=len(private_ids))
+
+    if private_ids:
+        return BobIdentity(match_key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL, rows=private_rows)
+
+    # A profile can appear under both keys; count each stale profile once.
+    stale = {row.get("hibob_root_id") for row in rows if row.get("in_latest_extract") is not True}
+    return BobIdentity(status=rc.BOB_PROFILE_NOT_FOUND, stale_records_ignored=len(stale))
+
+
 # --- Benivo assignment selection -----------------------------------------------------------
 
 def _as_int(value: Any) -> Optional[int]:
@@ -292,7 +351,17 @@ def evaluate_bob_side(
         result.match_status = result.result = rc.MATCH_KEY_MISSING
         return result, None
 
-    selection = select_bob_record(profiles_by_email.get(key) or [])
+    identity = resolve_bob_identity(profiles_by_email.get(key) or [])
+
+    if identity.match_key is None:
+        result.match_status = result.result = identity.status
+        result.error_reason = identity.ambiguity_reason
+        result.bob_records_found = identity.profiles_found
+        result.bob_stale_records_ignored = identity.stale_records_ignored
+        return result, None
+
+    result.bob_match_key = identity.match_key
+    selection = select_bob_record(identity.rows)
     result.match_status = selection.status
     result.bob_records_found = selection.records_found
     result.bob_records_without_valid_start = selection.records_without_valid_start

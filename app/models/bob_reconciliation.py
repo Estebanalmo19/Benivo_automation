@@ -8,8 +8,12 @@ assignment dates is still unconfirmed. See docs/PHASE1_ARCHITECTURE.md's
 HiBob Date Reconciliation section.
 
 Confirmed business rules (Mihai, 2026-10-20):
-  - Start Date = the LATEST valid HiBob work.startDate among the profiles
-    matching the person's email (no new-hire / internal-mover distinction).
+  - Identity: exact root email, else (only when no root match) exact
+    private email; more than one distinct current profile, or a root match
+    contradicted by another profile's private email -> MATCH_AMBIGUOUS.
+  - Start Date = the LATEST valid HiBob work.startDate among the rows of
+    the identified person (no new-hire / internal-mover distinction; an
+    old start predating the Benivo case is valid).
   - End Date   = HiBob employee.lastDayOfWork ("Last day of work") of that
     SAME selected profile -- never mixed across profiles.
 """
@@ -25,6 +29,16 @@ BOB_PROFILE_NOT_FOUND = "BOB_PROFILE_NOT_FOUND"
 MATCH_AMBIGUOUS = "MATCH_AMBIGUOUS"
 BOB_START_DATE_MISSING = "BOB_START_DATE_MISSING"
 BOB_START_DATE_INVALID = "BOB_START_DATE_INVALID"
+
+# --- Bob identity key (which exact email column identified the HiBob person) --------
+BOB_MATCH_KEY_ROOT_EMAIL = "ROOT_EMAIL"  # raw_root_email (root.email)
+BOB_MATCH_KEY_PRIVATE_EMAIL = "PRIVATE_EMAIL"  # raw_home_privateemail (home.privateEmail)
+
+# error_reason values for an identity-level MATCH_AMBIGUOUS (more than one
+# distinct current HiBob profile could be this person -- never guessed).
+AMBIGUITY_MULTIPLE_ROOT_PROFILES = "MULTIPLE_ROOT_PROFILES"
+AMBIGUITY_MULTIPLE_PRIVATE_PROFILES = "MULTIPLE_PRIVATE_PROFILES"
+AMBIGUITY_CROSS_KEY_CONFLICT = "CROSS_KEY_CONFLICT"
 
 # --- Per-field comparison (Start / End columns) -------------------------------------
 COMPARISON_SAME = "SAME"
@@ -72,7 +86,8 @@ class BobReconciliationResult:
     email_masked: Optional[str] = None
     case_created_at: Optional[datetime] = None
     match_status: Optional[str] = None
-    bob_records_found: int = 0  # current-extract profiles for this email
+    bob_match_key: Optional[str] = None  # ROOT_EMAIL / PRIVATE_EMAIL once one HiBob person is identified
+    bob_records_found: int = 0  # current-extract rows for this email (distinct profiles when identity is ambiguous)
     bob_records_without_valid_start: int = 0  # diagnostics: blank/malformed start among them
     bob_stale_records_ignored: int = 0  # diagnostics: rows HiBob no longer returns
     selected_hibob_id: Optional[str] = None

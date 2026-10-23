@@ -1150,6 +1150,7 @@ def _bob_result(eid, result, **extra):
         benivo_assignment_id=100,
         email_masked="j***@example.com",
         match_status=rc.MATCH_SELECTED,
+        bob_match_key=rc.BOB_MATCH_KEY_ROOT_EMAIL,
         bob_records_found=1,
         selected_hibob_id="3000000000000000001",
         selected_bob_start_date="2026-11-23",
@@ -1203,9 +1204,9 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
             _bob_result("B", rc.NO_CHANGE, benivo_start_date="2026-11-23", start_comparison=rc.COMPARISON_SAME),
             _bob_result("C", rc.END_UPDATE_REQUIRED, selected_bob_last_working_day="2027-06-30", end_comparison=rc.COMPARISON_DIFFERENT),
             _bob_result("D", rc.BOTH_UPDATE_REQUIRED, bob_records_found=2, end_comparison=rc.COMPARISON_DIFFERENT),
-            _bob_result("E", rc.BOB_PROFILE_NOT_FOUND, match_status=rc.BOB_PROFILE_NOT_FOUND, bob_records_found=0, selected_hibob_id=None, selected_bob_start_date=None),
-            _bob_result("F", rc.MATCH_AMBIGUOUS, match_status=rc.MATCH_AMBIGUOUS, bob_records_found=2),
-            _bob_result("G", rc.BOB_START_DATE_MISSING, match_status=rc.BOB_START_DATE_MISSING),
+            _bob_result("E", rc.BOB_PROFILE_NOT_FOUND, match_status=rc.BOB_PROFILE_NOT_FOUND, bob_match_key=None, bob_records_found=0, selected_hibob_id=None, selected_bob_start_date=None),
+            _bob_result("F", rc.MATCH_AMBIGUOUS, match_status=rc.MATCH_AMBIGUOUS, bob_match_key=None, bob_records_found=2, error_reason=rc.AMBIGUITY_CROSS_KEY_CONFLICT),
+            _bob_result("G", rc.BOB_START_DATE_MISSING, match_status=rc.BOB_START_DATE_MISSING, bob_match_key=rc.BOB_MATCH_KEY_PRIVATE_EMAIL),
             _bob_result("H", rc.BOB_END_DATE_INVALID),
             _bob_result("I", rc.BENIVO_LOOKUP_FAILED, error_reason="HTTP 503: unavailable"),
             _bob_result("J", rc.BENIVO_DATE_UNEXPECTED_FORMAT),
@@ -1245,6 +1246,10 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
     assert rows["C"]["selected_bob_last_working_day"] == "2027-06-30"
     assert rows["D"]["bob_records_found"] == 2
     assert rows["I"]["error_reason"] == "HTTP 503: unavailable"
+    assert rows["A"]["bob_match_key"] == rc.BOB_MATCH_KEY_ROOT_EMAIL
+    assert rows["G"]["bob_match_key"] == rc.BOB_MATCH_KEY_PRIVATE_EMAIL
+    assert rows["E"]["bob_match_key"] is None  # blank when unresolved
+    assert rows["F"]["bob_match_key"] is None and rows["F"]["error_reason"] == rc.AMBIGUITY_CROSS_KEY_CONFLICT
     assert all(r["write_authorization"] == rc.WRITE_NOT_AUTHORIZED for r in rows.values())
 
 
@@ -1256,7 +1261,7 @@ def test_report_bob_sheet_has_selection_columns_no_names_no_heuristics(tmp_path,
 
     ws = load_workbook(report_path)["Bob Date Reconciliation"]
     header = [c.value for c in ws[2]]
-    for column in ("match_status", "bob_records_found", "selected_bob_start_date", "selected_bob_last_working_day",
+    for column in ("match_status", "bob_match_key", "bob_records_found", "selected_bob_start_date", "selected_bob_last_working_day",
                    "benivo_start_date", "benivo_end_date", "start_comparison", "end_comparison", "result", "write_authorization"):
         assert column in header
     assert not any("name" in column for column in header)

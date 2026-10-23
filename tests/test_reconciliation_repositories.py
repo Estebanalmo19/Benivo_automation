@@ -56,9 +56,9 @@ def test_hibob_query_skipped_for_empty_or_blank_emails():
 
 def test_hibob_query_normalizes_dedupes_and_groups_all_matches():
     rows = [
-        {"match_email": "jane@example.com", "hibob_root_id": "1", "in_latest_extract": True},
-        {"match_email": "jane@example.com", "hibob_root_id": "2", "in_latest_extract": False},
-        {"match_email": "bob@example.com", "hibob_root_id": "3", "in_latest_extract": True},
+        {"match_key": "ROOT_EMAIL", "match_email": "jane@example.com", "hibob_root_id": "1", "in_latest_extract": True},
+        {"match_key": "PRIVATE_EMAIL", "match_email": "jane@example.com", "hibob_root_id": "2", "in_latest_extract": False},
+        {"match_key": "PRIVATE_EMAIL", "match_email": "bob@example.com", "hibob_root_id": "3", "in_latest_extract": True},
     ]
     context_manager, cursor = _fake_db_cursor(rows)
 
@@ -68,6 +68,7 @@ def test_hibob_query_normalizes_dedupes_and_groups_all_matches():
     _sql, params = cursor.execute.call_args[0]
     assert params == {"emails": ["bob@example.com", "jane@example.com"]}
     assert [r["hibob_root_id"] for r in profiles["jane@example.com"]] == ["1", "2"]  # every row returned; the service selects
+    assert [r["match_key"] for r in profiles["jane@example.com"]] == ["ROOT_EMAIL", "PRIVATE_EMAIL"]  # key kept per row
     assert len(profiles["bob@example.com"]) == 1
 
 
@@ -75,10 +76,13 @@ def test_hibob_query_selects_only_needed_columns_and_exact_email_match():
     sql = hibob_repository.PROFILES_BY_EMAIL_SQL
     assert "FROM hibob_etl.employees" in sql
     assert "lower(trim(e.raw_root_email)) = ANY(%(emails)s)" in sql
+    assert "lower(trim(e.raw_home_privateemail)) = ANY(%(emails)s)" in sql
+    assert "'ROOT_EMAIL' AS match_key" in sql and "'PRIVATE_EMAIL' AS match_key" in sql
+    assert "UNION ALL" in sql and sql.count("e.updated_at >= le.started_at") == 2  # freshness on both keys
     for column in ("e.hibob_root_id", "e.raw_work_startdate", "e.raw_employee_lastdayofwork", "in_latest_extract"):
         assert column in sql
-    for unused in ("firstname", "surname", "fullname", "displayname", "privateemail", "ILIKE", "LIKE", "similarity",
-                   "creationdatetime", "lifecyclestatus", "terminationdate", "hr_employee_lastdayofwork"):
+    for unused in ("firstname", "surname", "fullname", "displayname", "ILIKE", "LIKE", "similarity", "originalstartdate",
+                   "creationdatetime", "lifecyclestatus", "terminationdate", "hr_employee_lastdayofwork", "hr_home_privateemail"):
         assert unused not in sql
 
 
