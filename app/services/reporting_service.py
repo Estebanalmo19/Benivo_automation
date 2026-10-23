@@ -46,6 +46,7 @@ from app.services.start_date_service import resolve_effective_start_date
 logger = logging.getLogger(__name__)
 
 REPORT_FILENAME_PREFIX = "benivo_operational_report"
+RECONCILIATION_REPORT_FILENAME_PREFIX = "benivo_reconciliation_report"
 
 # benivo_status values that mean a candidate will NEVER be posted to Benivo
 # for a business reason (as opposed to PENDING_*/NEEDS_RECRUITER_REVIEW,
@@ -134,6 +135,7 @@ _SEMANTIC_STRING_VALUES = {
     rc.UNEXPECTED_ERROR: "error",
     rc.WRITE_DRY_RUN: "info",
     rc.WRITE_BLOCKED: "info",
+    rc.WRITE_NOT_ALLOWLISTED: "info",
     rc.WRITE_AUDIT_FAILED: "error",
 }
 
@@ -171,8 +173,8 @@ _THIN_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=
 # last_sent_* are the dates THIS automation last successfully sent (rebuilt
 # from benivo.post_log), NOT a live Benivo read. "result" is the comparison
 # (*_UPDATE_REQUIRED = Bob differs); "write_status" is what happened about
-# it (DISABLED / DRY_RUN = would have sent patch_fields; SUCCESS / FAILED /
-# AUDIT_FAILED = a real PATCH was attempted).
+# it (DISABLED / DRY_RUN / NOT_ALLOWLISTED = would have sent patch_fields,
+# write_attempted=False; SUCCESS / FAILED / AUDIT_FAILED = a real PATCH).
 BOB_RECONCILIATION_COLUMNS = [
     "application_eid",
     "email_masked",
@@ -196,6 +198,7 @@ BOB_RECONCILIATION_COLUMNS = [
     "error_reason",
     "write_enabled",
     "write_status",
+    "write_attempted",
     "patch_fields",
     "http_status_code",
     "write_error",
@@ -476,6 +479,7 @@ def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[st
             "error_reason": r.error_reason,
             "write_enabled": run.write_mode == rc.WRITE_MODE_ENABLED,
             "write_status": r.write_status,
+            "write_attempted": r.write_attempted,
             "patch_fields": r.patch_fields,
             "http_status_code": r.http_status_code,
             "write_error": r.write_error,
@@ -500,6 +504,9 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
     rows.append(("Reconciliation Status", run.status if not run.error else f"{run.status} -- {run.error}"))
     rows.append(("Reconciliation Go-Live", _excel_safe(run.go_live_at) if run.go_live_at else "N/A"))
     rows.append(("Reconciliation Write Mode", _BOB_WRITE_MODE_LABELS.get(run.write_mode, run.write_mode or "N/A")))
+    rows.append(("Reconciliation Write Allowlist", run.write_allowlist or "(none -- no case authorized)"))
+    if run.allowlisted_outside_cohort:
+        rows.append(("Allowlisted But Not In Cohort (never written)", ", ".join(run.allowlisted_outside_cohort)))
 
     counts: Dict[str, int] = {}
     write_counts: Dict[str, int] = {}
@@ -526,6 +533,7 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
         ("Date PATCH Failed", _count_with_pct(write_counts.get(rc.WRITE_FAILED, 0) + write_counts.get(rc.WRITE_AUDIT_FAILED, 0), total)),
         ("Date PATCH Not Sent (write disabled/dry run)", _count_with_pct(
             write_counts.get(rc.WRITE_DISABLED, 0) + write_counts.get(rc.WRITE_DRY_RUN, 0), total)),
+        ("Date PATCH Not Sent (not allowlisted)", _count_with_pct(write_counts.get(rc.WRITE_NOT_ALLOWLISTED, 0), total)),
     ])
     return rows
 
@@ -535,6 +543,50 @@ _BOB_WRITE_MODE_LABELS = {
     rc.WRITE_MODE_DISABLED: "DISABLED (HIBOB_RECONCILIATION_WRITE_ENABLED not true -- nothing sent)",
     rc.WRITE_MODE_DRY_RUN: "DRY RUN (BENIVO_DRY_RUN not false -- nothing sent)",
 }
+
+
+def _write_bob_reconciliation_sheet(wb: Workbook, run: rc.BobReconciliationRun, banner_text: str) -> None:
+    if run.status == rc.STEP_COMPLETED:
+        empty_note = "No Benivo cases created at/after the reconciliation go-live yet."
+    else:
+        empty_note = f"Reconciliation step did not complete ({run.status}); see the Executive Summary."
+
+    _write_table_sheet(
+        wb.create_sheet("Bob Date Reconciliation"),
+        _build_bob_reconciliation_rows(run),
+        empty_note=empty_note,
+        columns=BOB_RECONCILIATION_COLUMNS,
+        banner_text=banner_text,
+    )
+
+
+def generate_reconciliation_report(run: rc.BobReconciliationRun, run_id: str) -> Path:
+    """
+    Local Excel artifact for "app.main reconcile" (no posting data, never
+    delivered to Power Automate): an Executive Summary with only the HiBob
+    Date Reconciliation section, plus the same "Bob Date Reconciliation"
+    sheet the operational report uses. Reads nothing -- built from `run`.
+    """
+    execution_timestamp = datetime.now(timezone.utc)
+    banner_text = (
+        f"Benivo HiBob Date Reconciliation   |   Run: {execution_timestamp.strftime('%Y-%m-%d %H:%M UTC')}   |   "
+        f"Write mode: {run.write_mode or 'N/A'}"
+    )
+    summary_rows: List[Any] = [("Run", SECTION_HEADER), ("Run Id", run_id), ("Run Timestamp", _excel_safe(execution_timestamp))]
+    summary_rows.extend(_bob_reconciliation_summary_rows(run))
+
+    wb = Workbook()
+    summary_ws = wb.active
+    summary_ws.title = "Executive Summary"
+    _write_summary_sheet(summary_ws, summary_rows, banner_text=banner_text)
+
+    if run.status != rc.STEP_DISABLED:
+        _write_bob_reconciliation_sheet(wb, run, banner_text)
+
+    report_path = _report_dir() / f"{RECONCILIATION_REPORT_FILENAME_PREFIX}_{execution_timestamp.strftime('%Y%m%dT%H%M%SZ')}.xlsx"
+    wb.save(report_path)
+    logger.info("Reconciliation report generated: %s", report_path)
+    return report_path
 
 
 def _candidate_name(candidate: Dict[str, Any]) -> Optional[str]:
@@ -1166,7 +1218,9 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "Its Start Date and its own Last Working Day are compared with the dates this automation LAST SENT to "
             "Benivo (last_sent_*, rebuilt from our own audit log -- Benivo itself is not read, so a manual edit made "
             "directly in Benivo is not visible here). START/END/BOTH_UPDATE_REQUIRED mean Bob differs; write_status "
-            "says what happened: DISABLED / DRY_RUN = nothing sent (patch_fields shows what would be), SUCCESS / "
+            "says what happened: DISABLED / DRY_RUN / NOT_ALLOWLISTED = nothing sent (patch_fields shows what would "
+            "be; NOT_ALLOWLISTED = writes are on but this application_eid is not in "
+            "HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS), SUCCESS / "
             "FAILED = a real Case PATCH carrying only the changed dates. A missing HiBob Last Working Day never means "
             "\"clear the Benivo End Date\" (NO_BOB_END_DATE). BOB_PROFILE_NOT_FOUND and MATCH_AMBIGUOUS (more than one HiBob profile for the email -- "
             "error_reason MULTIPLE_ROOT_PROFILES / MULTIPLE_PRIVATE_PROFILES / CROSS_KEY_CONFLICT -- or rows tied on the "
@@ -1680,18 +1734,7 @@ def generate_reports(
     # Only when the reconciliation step actually ran (enabled, completed or
     # failed) -- a disabled/not-run step adds no sheet.
     if bob_reconciliation is not None and bob_reconciliation.status != rc.STEP_DISABLED:
-        if bob_reconciliation.status == rc.STEP_COMPLETED:
-            bob_empty_note = "No Benivo cases created at/after the reconciliation go-live yet."
-        else:
-            bob_empty_note = f"Reconciliation step did not complete ({bob_reconciliation.status}); see the Executive Summary."
-
-        _write_table_sheet(
-            wb.create_sheet("Bob Date Reconciliation"),
-            _build_bob_reconciliation_rows(bob_reconciliation),
-            empty_note=bob_empty_note,
-            columns=BOB_RECONCILIATION_COLUMNS,
-            banner_text=banner_text,
-        )
+        _write_bob_reconciliation_sheet(wb, bob_reconciliation, banner_text)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_path = _report_dir() / f"{REPORT_FILENAME_PREFIX}_{timestamp}.xlsx"

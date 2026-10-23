@@ -66,8 +66,12 @@ Write gates -- a real PATCH needs ALL of:
   2. the case inside the prospective cohort (reconciliation_repository)
   3. HIBOB_RECONCILIATION_WRITE_ENABLED = true
   4. BENIVO_DRY_RUN = false
-Otherwise write_status is DISABLED / DRY_RUN and the report shows exactly
-what WOULD be sent. Every real attempt is audited as one append-only
+  5. the application_eid authorized by HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS
+     (unset/blank = none; exact token ALL = every eligible case). The
+     allowlist only narrows: it never adds a case to the cohort.
+Otherwise write_status is DISABLED / DRY_RUN / NOT_ALLOWLISTED and the
+report shows exactly what WOULD be sent; the whole cohort is always
+evaluated and reported. Every real attempt is audited as one append-only
 benivo.post_log row, action UPDATE_BOB_DATES, status SUCCESS (Benivo 2xx)
 or FAILED. Only SUCCESS rows advance the last-known-sent state. If Benivo
 accepted the PATCH but the SUCCESS audit row cannot be written, the case is
@@ -87,7 +91,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from app import config
 from app.clients import benivo_client
@@ -561,6 +565,18 @@ def resolve_write_mode() -> str:
 _WRITE_STATUS_FOR_CLOSED_MODE = {rc.WRITE_MODE_DISABLED: rc.WRITE_DISABLED, rc.WRITE_MODE_DRY_RUN: rc.WRITE_DRY_RUN}
 
 
+def is_write_authorized(application_eid: Any, allowlist: FrozenSet[str]) -> bool:
+    """Gate 5. Empty allowlist -> nobody; the exact ALL token -> everybody; otherwise an exact application_eid match."""
+    if config.RECONCILIATION_WRITE_ALL in allowlist:
+        return True
+
+    return isinstance(application_eid, str) and application_eid in allowlist
+
+
+def _describe_allowlist(allowlist: FrozenSet[str]) -> str:
+    return ",".join(sorted(allowlist))
+
+
 def build_bob_dates_post_log_insert(
     run_id: str, case: Dict[str, Any], payload: Dict[str, Any], response: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -596,6 +612,8 @@ def build_bob_dates_post_log_insert(
 
 def _patch_and_audit(access_token: str, run_id: str, result: rc.BobReconciliationResult, case: Dict[str, Any], payload: Dict[str, Any]) -> None:
     """One case: PATCH, then one audit row recording the real outcome. Never raises for Benivo/audit failures."""
+    result.write_attempted = True
+
     try:
         response = benivo_client.update_case(access_token, payload)
     except Exception as exc:  # transport error, non-JSON body, ...: the outcome is unknown -> FAILED, never SUCCESS
@@ -678,23 +696,37 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
         return rc.BobReconciliationRun(status=rc.STEP_DISABLED)
 
     write_mode = resolve_write_mode()
+    allowlist = config.hibob_reconciliation_write_application_eids()
     checked_at = datetime.now(timezone.utc)
     cohort = reconciliation_repository.get_reconciliation_cohort(go_live_at)
+    cohort_eids = {case.get("application_eid") for case in cohort}
+    outside = sorted(allowlist - cohort_eids - {config.RECONCILIATION_WRITE_ALL})
     logger.info(
-        "HiBob date reconciliation: %d case(s) created at/after %s; write mode %s.",
-        len(cohort), go_live_at.isoformat(), write_mode,
+        "HiBob date reconciliation: %d case(s) created at/after %s; write mode %s; write allowlist %s.",
+        len(cohort), go_live_at.isoformat(), write_mode, _describe_allowlist(allowlist) or "(none)",
     )
 
+    if outside:
+        logger.warning(
+            "HiBob date reconciliation: allowlisted application_eid(s) not in the reconciliation cohort, never written: %s",
+            ", ".join(outside),
+        )
+
+    run_info = {
+        "go_live_at": go_live_at,
+        "write_mode": write_mode,
+        "write_allowlist": _describe_allowlist(allowlist),
+        "allowlisted_outside_cohort": outside,
+    }
+
     if not cohort:
-        return rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=go_live_at, write_mode=write_mode)
+        return rc.BobReconciliationRun(status=rc.STEP_COMPLETED, **run_info)
 
     try:
         profiles_by_email = hibob_repository.get_profiles_by_emails(case.get("email") for case in cohort)
     except Exception as exc:
         logger.error("HiBob date reconciliation: HiBob source unavailable (%s). No case evaluated.", type(exc).__name__)
-        return rc.BobReconciliationRun(
-            status=rc.STEP_BOB_SOURCE_UNAVAILABLE, go_live_at=go_live_at, write_mode=write_mode, error=_short_error(exc)
-        )
+        return rc.BobReconciliationRun(status=rc.STEP_BOB_SOURCE_UNAVAILABLE, error=_short_error(exc), **run_info)
 
     history_by_eid = reconciliation_repository.get_successful_date_history(case.get("application_eid") for case in cohort)
 
@@ -717,10 +749,12 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
         if payload is None:
             continue
 
-        if write_mode == rc.WRITE_MODE_ENABLED:
-            pending.append((result, case, payload))
-        else:
+        if write_mode != rc.WRITE_MODE_ENABLED:
             result.write_status = _WRITE_STATUS_FOR_CLOSED_MODE[write_mode]
+        elif not is_write_authorized(result.application_eid, allowlist):
+            result.write_status = rc.WRITE_NOT_ALLOWLISTED
+        else:
+            pending.append((result, case, payload))
 
     if pending:
         _execute_writes(pending, run_id)
@@ -730,4 +764,31 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
         dict(sorted(Counter(r.result for r in results).items())),
         dict(sorted(Counter(r.write_status for r in results).items())),
     )
-    return rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=go_live_at, write_mode=write_mode, results=results)
+    return rc.BobReconciliationRun(status=rc.STEP_COMPLETED, results=results, **run_info)
+
+
+def summarize_run(run: rc.BobReconciliationRun) -> Dict[str, Any]:
+    """Operator-facing counts for one run (logged by "app.main reconcile"). Pure."""
+    results = Counter(r.result for r in run.results)
+    writes = Counter(r.write_status for r in run.results)
+    return {
+        "status": run.status,
+        "write_mode": run.write_mode,
+        "write_allowlist": run.write_allowlist if run.write_allowlist else "(none)",
+        "allowlisted_outside_cohort": list(run.allowlisted_outside_cohort),
+        "cohort_evaluated": len(run.results),
+        "no_change": results[rc.NO_CHANGE],
+        "start_update_required": results[rc.START_UPDATE_REQUIRED],
+        "end_update_required": results[rc.END_UPDATE_REQUIRED],
+        "both_update_required": results[rc.BOTH_UPDATE_REQUIRED],
+        "bob_profile_not_found": results[rc.BOB_PROFILE_NOT_FOUND],
+        "match_ambiguous": results[rc.MATCH_AMBIGUOUS],
+        "other_blocked": writes[rc.WRITE_BLOCKED] - results[rc.BOB_PROFILE_NOT_FOUND] - results[rc.MATCH_AMBIGUOUS],
+        "writes_disabled": writes[rc.WRITE_DISABLED],
+        "writes_dry_run": writes[rc.WRITE_DRY_RUN],
+        "not_allowlisted": writes[rc.WRITE_NOT_ALLOWLISTED],
+        "writes_attempted": sum(1 for r in run.results if r.write_attempted),
+        "writes_succeeded": writes[rc.WRITE_SUCCESS],
+        "writes_failed": writes[rc.WRITE_FAILED],
+        "writes_audit_failed": writes[rc.WRITE_AUDIT_FAILED],
+    }

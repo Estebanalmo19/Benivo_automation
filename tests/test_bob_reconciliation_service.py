@@ -560,11 +560,12 @@ class _Env:
     """Patches every boundary the service touches. Benivo calls other than token + update_case explode if ever called."""
 
     def __init__(self, cohort, profiles, history=None, responses=None, go_live=GO_LIVE, write_enabled=True, dry_run=False,
-                 token_error=None, hibob_error=None, audit_error=None):
+                 token_error=None, hibob_error=None, audit_error=None, allowlist=frozenset({"ALL"})):
         self.cohort, self.profiles, self.history = cohort, profiles, history or {}
         self.responses = responses or {}
         self.go_live, self.write_enabled, self.dry_run = go_live, write_enabled, dry_run
         self.token_error, self.hibob_error, self.audit_error = token_error, hibob_error, audit_error
+        self.allowlist = allowlist  # explicit ALL by default so the write-path tests exercise gates 1-4; gate 5 tests narrow it
         self.audited = []
 
     def __enter__(self):
@@ -572,6 +573,7 @@ class _Env:
             patch.object(svc.config, "hibob_reconciliation_go_live_at", return_value=self.go_live),
             patch.object(svc.config, "hibob_reconciliation_write_enabled", return_value=self.write_enabled),
             patch.object(svc.config, "is_dry_run", return_value=self.dry_run),
+            patch.object(svc.config, "hibob_reconciliation_write_application_eids", return_value=self.allowlist),
             patch.object(svc.reconciliation_repository, "get_reconciliation_cohort", return_value=self.cohort),
             patch.object(svc.reconciliation_repository, "get_successful_date_history", side_effect=self._history),
             patch.object(svc.hibob_repository, "get_profiles_by_emails", side_effect=self.hibob_error or self._profiles),
@@ -585,7 +587,7 @@ class _Env:
             patch("app.clients.benivo_client.requests.patch", side_effect=AssertionError("only via the mocked update_case")),
         ]
         mocks = [p.start() for p in self.patches]
-        self.cohort_mock, self.history_mock, self.hibob_mock, self.token_mock, self.patch_mock = mocks[3], mocks[4], mocks[5], mocks[6], mocks[7]
+        self.cohort_mock, self.history_mock, self.hibob_mock, self.token_mock, self.patch_mock = mocks[4], mocks[5], mocks[6], mocks[7], mocks[8]
         return self
 
     def _profiles(self, emails):
@@ -964,3 +966,206 @@ def test_reconciliation_sql_is_select_only():
         assert upper.strip().startswith(("SELECT", "WITH"))
         for keyword in ("INSERT ", "UPDATE ", "DELETE ", "MERGE ", "TRUNCATE ", "ALTER ", "DROP "):
             assert keyword not in upper, keyword
+
+
+# ---------------------------------------------------------------------------
+# Canary controls: write allowlist (gate 5)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw", [None, "", "   ", " , ,, "])
+def test_allowlist_unset_empty_or_blank_authorizes_nobody(monkeypatch, raw):
+    from app import config
+    if raw is None:
+        monkeypatch.delenv("HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS", raising=False)
+    else:
+        monkeypatch.setenv("HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS", raw)
+    allowlist = config.hibob_reconciliation_write_application_eids()
+    assert allowlist == frozenset()
+    assert not svc.is_write_authorized("pfKv6zwE", allowlist)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("pfKv6zwE", {"pfKv6zwE"}),
+        ("pfKv6zwE,pGvMnzwo", {"pfKv6zwE", "pGvMnzwo"}),
+        ("  pfKv6zwE ,\tpGvMnzwo  ,", {"pfKv6zwE", "pGvMnzwo"}),
+        ("ALL", {"ALL"}),
+        ("pfKv6zwE, ALL ,pGvMnzwo", {"ALL"}),
+        ("all", {"all"}),  # only the exact token ALL means everything
+    ],
+)
+def test_allowlist_parsing(monkeypatch, raw, expected):
+    from app import config
+    monkeypatch.setenv("HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS", raw)
+    assert config.hibob_reconciliation_write_application_eids() == frozenset(expected)
+
+
+def test_allowlist_matching_is_exact_and_case_sensitive():
+    allowlist = frozenset({"pfKv6zwE"})
+    assert svc.is_write_authorized("pfKv6zwE", allowlist)
+    for other in ("PFKV6ZWE", "pfkv6zwe", "pfKv6zw", " pfKv6zwE", None):
+        assert not svc.is_write_authorized(other, allowlist), other
+    assert not svc.is_write_authorized("anything", frozenset({"all"}))
+    assert svc.is_write_authorized("anything", frozenset({"ALL"}))
+
+
+def _three_update_cases():
+    cohort = [_case(eid, f"{eid.lower()}@x.com", case_id) for eid, case_id in (("pfKv6zwE", 11), ("pGvMnzwo", 12), ("pOther01", 13))]
+    profiles = {f"{eid.lower()}@x.com": [_row("2026-11-23", email=f"{eid.lower()}@x.com")] for eid in ("pfKv6zwE", "pGvMnzwo", "pOther01")}
+    history = {eid: [_create_row("2026-11-02", eid=eid)] for eid in ("pfKv6zwE", "pGvMnzwo", "pOther01")}
+    return cohort, profiles, history
+
+
+def test_not_allowlisted_never_calls_benivo_but_keeps_the_proposed_patch_visible():
+    cohort, profiles, history = _three_update_cases()
+
+    with _Env(cohort, profiles, history, allowlist=frozenset()) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    for result in run.results:
+        assert result.result == rc.START_UPDATE_REQUIRED and result.patch_fields == "startDateOfAssignment"
+        assert (result.write_status, result.write_attempted) == (rc.WRITE_NOT_ALLOWLISTED, False)
+        assert result.selected_bob_start_date == "2026-11-23" and result.last_sent_start_date == "2026-11-02"
+    assert run.write_mode == rc.WRITE_MODE_ENABLED and run.write_allowlist == ""
+    env.token_mock.assert_not_called()
+    env.patch_mock.assert_not_called()
+    assert env.audited == []
+
+
+def test_only_the_allowlisted_case_is_patched_and_the_whole_cohort_is_reported():
+    cohort, profiles, history = _three_update_cases()
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"pfKv6zwE"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    statuses = {r.application_eid: (r.write_status, r.write_attempted) for r in run.results}
+    assert statuses == {
+        "pfKv6zwE": (rc.WRITE_SUCCESS, True),
+        "pGvMnzwo": (rc.WRITE_NOT_ALLOWLISTED, False),
+        "pOther01": (rc.WRITE_NOT_ALLOWLISTED, False),
+    }
+    env.patch_mock.assert_called_once_with("tok", {"findBy": {"caseId": 11}, "data": {"startDateOfAssignment": "2026-11-23"}})
+    assert [row["application_eid"] for row in env.audited] == ["pfKv6zwE"]
+    assert run.write_allowlist == "pfKv6zwE"
+
+
+def test_explicit_all_authorizes_every_eligible_case():
+    cohort, profiles, history = _three_update_cases()
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"ALL"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert {r.write_status for r in run.results} == {rc.WRITE_SUCCESS}
+    assert env.patch_mock.call_count == 3
+
+
+def test_allowlisted_eid_outside_the_cohort_is_never_written_and_never_widens_it():
+    cohort, profiles, history = _three_update_cases()
+    cohort = cohort[1:]  # pfKv6zwE NOT in the go-live cohort
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"pfKv6zwE"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert [r.application_eid for r in run.results] == ["pGvMnzwo", "pOther01"]  # cohort unchanged
+    assert {r.write_status for r in run.results} == {rc.WRITE_NOT_ALLOWLISTED}
+    assert run.allowlisted_outside_cohort == ["pfKv6zwE"]
+    env.cohort_mock.assert_called_once_with(GO_LIVE)  # the allowlist never reaches the cohort query
+    env.patch_mock.assert_not_called()
+
+
+def test_no_change_case_never_writes_even_when_allowlisted():
+    cohort, profiles, history = _one_case(start="2026-11-23", last_sent="2026-11-23")
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"A"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert (run.results[0].result, run.results[0].write_status, run.results[0].write_attempted) == (rc.NO_CHANGE, rc.WRITE_NOT_REQUIRED, False)
+    env.patch_mock.assert_not_called()
+
+
+def test_ambiguous_and_not_found_never_write_even_when_allowlisted():
+    cohort = [_case("AMB", "amb@x.com", 1), _case("NF", "nf@x.com", 2)]
+    profiles = {"amb@x.com": [_row(hibob_id="R1", email="amb@x.com"), _row(hibob_id="R2", email="amb@x.com")]}
+    history = {"AMB": [_create_row(eid="AMB")], "NF": [_create_row(eid="NF")]}
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"AMB", "NF"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    r = _by_eid(run)
+    assert (r["AMB"].result, r["AMB"].write_status) == (rc.MATCH_AMBIGUOUS, rc.WRITE_BLOCKED)
+    assert (r["NF"].result, r["NF"].write_status) == (rc.BOB_PROFILE_NOT_FOUND, rc.WRITE_BLOCKED)
+    env.patch_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "write_enabled,dry_run,expected",
+    [(True, True, rc.WRITE_DRY_RUN), (False, False, rc.WRITE_DISABLED), (False, True, rc.WRITE_DISABLED)],
+)
+def test_allowlist_never_overrides_the_general_write_gates(write_enabled, dry_run, expected):
+    cohort, profiles, history = _one_case()
+
+    with _Env(cohort, profiles, history, write_enabled=write_enabled, dry_run=dry_run, allowlist=frozenset({"A", "ALL"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.results[0].write_status == expected and run.results[0].write_attempted is False
+    env.patch_mock.assert_not_called()
+
+
+def test_go_live_unset_blocks_writes_even_with_allowlist_and_gates_open():
+    with _Env([_case("A", "a@x.com", 1)], {}, go_live=None, allowlist=frozenset({"A"})) as env:
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    assert run.status == rc.STEP_DISABLED
+    env.cohort_mock.assert_not_called()
+    env.patch_mock.assert_not_called()
+
+
+def test_allowlisted_success_advances_state_and_allowlisted_failure_does_not():
+    ok_cohort, ok_profiles, ok_history = _one_case(start="2026-11-30")
+    with _Env(ok_cohort, ok_profiles, ok_history, allowlist=frozenset({"A"})) as env:
+        svc.reconcile_bob_dates(RUN_ID)
+    ok_history["A"].extend(dict(row, posted_at=_at(1), id=next(_ids)) for row in env.audited)
+    assert svc.reconstruct_last_sent_state(ok_history["A"]).start_date == date(2026, 11, 30)
+
+    bad_cohort, bad_profiles, bad_history = _one_case(start="2026-11-30")
+    with _Env(bad_cohort, bad_profiles, bad_history, allowlist=frozenset({"A"}), responses={1013610: _err(500)}) as env:
+        svc.reconcile_bob_dates(RUN_ID)
+    bad_history["A"].extend(dict(row, posted_at=_at(1), id=next(_ids)) for row in env.audited)
+    assert [row["status"] for row in env.audited] == ["FAILED"]
+    assert svc.reconstruct_last_sent_state(bad_history["A"]).start_date == date(2026, 11, 23)
+
+
+def test_summarize_run_counts_for_the_reconcile_command():
+    cohort, profiles, history = _three_update_cases()
+    cohort.append(_case("SAME", "same@x.com", 14))
+    profiles["same@x.com"] = [_row("2026-11-02", email="same@x.com")]
+    history["SAME"] = [_create_row("2026-11-02", eid="SAME")]
+    cohort.append(_case("NF", "nf@x.com", 15))
+    history["NF"] = [_create_row(eid="NF")]
+
+    with _Env(cohort, profiles, history, allowlist=frozenset({"pfKv6zwE", "ghost"}), responses={11: _ok(204)}):
+        run = svc.reconcile_bob_dates(RUN_ID)
+
+    summary = svc.summarize_run(run)
+    assert summary["cohort_evaluated"] == 5
+    assert (summary["no_change"], summary["start_update_required"], summary["bob_profile_not_found"]) == (1, 3, 1)
+    assert (summary["not_allowlisted"], summary["writes_attempted"], summary["writes_succeeded"], summary["writes_failed"]) == (2, 1, 1, 0)
+    assert summary["write_allowlist"] == "ghost,pfKv6zwE" and summary["allowlisted_outside_cohort"] == ["ghost"]
+    for key in ("end_update_required", "both_update_required", "match_ambiguous", "writes_disabled"):
+        assert summary[key] == 0, key
+
+
+def test_reconciliation_never_reads_posting_selectors():
+    source = inspect.getsource(svc)
+    for posting_only in ("max_candidates", "uat_application_eid", "approved_batch", "BENIVO_MAX_CANDIDATES", "BENIVO_UAT_APPLICATION_EID"):
+        assert posting_only not in source, posting_only
+
+
+def test_posting_selectors_ignore_the_reconciliation_allowlist(monkeypatch):
+    from app import config
+    monkeypatch.setenv("HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS", "pfKv6zwE")
+    monkeypatch.delenv("BENIVO_UAT_APPLICATION_EID", raising=False)
+    monkeypatch.delenv("BENIVO_MAX_CANDIDATES", raising=False)
+    assert config.uat_application_eid() is None
+    assert config.max_candidates() == 1

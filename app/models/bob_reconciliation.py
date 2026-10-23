@@ -8,7 +8,7 @@ is not used, so manual edits made directly in Benivo are not observed.
 Comparison and write execution are separate concepts: `result` says how Bob
 differs from what we last sent (NO_CHANGE / *_UPDATE_REQUIRED / a fail-closed
 code); `write_status` says what happened about it (NOT_REQUIRED, BLOCKED,
-DISABLED, DRY_RUN, SUCCESS, FAILED, AUDIT_FAILED). A PATCH is only ever sent
+DISABLED, DRY_RUN, NOT_ALLOWLISTED, SUCCESS, FAILED, AUDIT_FAILED). A PATCH is only ever sent
 when every write gate is open -- see bob_reconciliation_service.py and
 docs/PHASE1_ARCHITECTURE.md's HiBob Date Reconciliation section.
 
@@ -76,6 +76,7 @@ WRITE_NOT_REQUIRED = "NOT_REQUIRED"  # NO_CHANGE: nothing to send
 WRITE_BLOCKED = "BLOCKED"  # fail-closed comparison result: never written
 WRITE_DISABLED = "DISABLED"  # HIBOB_RECONCILIATION_WRITE_ENABLED is not true
 WRITE_DRY_RUN = "DRY_RUN"  # write flag on, but BENIVO_DRY_RUN is not false
+WRITE_NOT_ALLOWLISTED = "NOT_ALLOWLISTED"  # general gates open, application_eid not in the write allowlist
 WRITE_SUCCESS = "SUCCESS"  # Benivo 2xx and UPDATE_BOB_DATES/SUCCESS audited
 WRITE_FAILED = "FAILED"  # Benivo error / transport failure (audited as FAILED when possible)
 # Benivo 2xx, but the SUCCESS audit row could not be written: last-known-sent
@@ -120,6 +121,7 @@ class BobReconciliationResult:
     error_reason: Optional[str] = None
     # Write execution.
     write_status: Optional[str] = None
+    write_attempted: bool = False  # True only once a Benivo PATCH request was actually issued
     patch_fields: Optional[str] = None  # e.g. "startDateOfAssignment,endDateOfAssignment"
     http_status_code: Optional[int] = None
     write_error: Optional[str] = None
@@ -131,5 +133,7 @@ class BobReconciliationRun:
     status: str
     go_live_at: Optional[datetime] = None
     write_mode: Optional[str] = None
+    write_allowlist: Optional[str] = None  # "ALL", "eid1,eid2", or "" (none authorized) -- as configured
+    allowlisted_outside_cohort: List[str] = field(default_factory=list)  # never written; reported for visibility
     results: List[BobReconciliationResult] = field(default_factory=list)
     error: Optional[str] = None

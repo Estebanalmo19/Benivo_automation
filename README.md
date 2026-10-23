@@ -198,6 +198,7 @@ python -m app.main classify   # re-derive benivo_status for every candidate
 python -m app.main report     # generate the Excel report; NEVER posts, regardless of BENIVO_DRY_RUN
 python -m app.main post       # select + post eligible candidates, respecting BENIVO_DRY_RUN
 python -m app.main run        # the full sequence: sync -> classify -> post -> report
+python -m app.main reconcile  # ONLY the HiBob date reconciliation (no sync/classify/posting); local report, no delivery
 ```
 
 Equivalent convenience scripts exist under `scripts/` (`run_sync.py`,

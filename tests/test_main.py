@@ -352,3 +352,125 @@ def test_run_with_reconciliation_disabled_by_default_makes_no_hibob_or_benivo_lo
     mock_lookup.assert_not_called()
     report_call = [c for c in manager.mock_calls if c[0] == "report"][0]
     assert report_call.kwargs["bob_reconciliation"].status == rc.STEP_DISABLED
+
+
+# ---------------------------------------------------------------------------
+# "reconcile": the reconciliation-only operational entry point
+# ---------------------------------------------------------------------------
+
+def _reconcile_patches(reconcile_run, report_error=None):
+    explode = lambda name: MagicMock(side_effect=AssertionError(f"{name} must not run in reconcile"))  # noqa: E731
+    mocks = {
+        "validate": MagicMock(),
+        "sync": explode("sync"),
+        "classify": explode("classify"),
+        "select": explode("candidate selection"),
+        "post": explode("candidate posting"),
+        "record": explode("post_log candidate write"),
+        "generate_reports": explode("operational report"),
+        "deliver": explode("report delivery"),
+        "reconcile": MagicMock(return_value=reconcile_run),
+        "reconcile_report": MagicMock(side_effect=report_error, return_value="reconciliation.xlsx"),
+    }
+    patches = [
+        patch("app.main.config.validate", mocks["validate"]),
+        patch("app.main.synchronization_service.sync_candidates", mocks["sync"]),
+        patch("app.main.classification_service.classify_candidates", mocks["classify"]),
+        patch("app.main.posting_service.select_postable_candidates", mocks["select"]),
+        patch("app.main.posting_service.post_candidates", mocks["post"]),
+        patch("app.main.posting_service.record_post_result", mocks["record"]),
+        patch("app.main.reporting_service.generate_reports", mocks["generate_reports"]),
+        patch("app.main.report_delivery_service.deliver_report", mocks["deliver"]),
+        patch("app.main.bob_reconciliation_service.reconcile_bob_dates", mocks["reconcile"]),
+        patch("app.main.reporting_service.generate_reconciliation_report", mocks["reconcile_report"]),
+    ]
+    return patches, mocks
+
+
+def test_reconcile_runs_only_the_reconciliation_and_writes_its_own_report():
+    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, write_mode=rc.WRITE_MODE_DISABLED)
+    patches, mocks = _reconcile_patches(run)
+    _start(patches)
+    try:
+        exit_code = app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+    mocks["reconcile"].assert_called_once()
+    run_id = mocks["reconcile"].call_args.args[0]
+    assert isinstance(run_id, str) and run_id
+    mocks["reconcile_report"].assert_called_once_with(run, run_id)
+    for name in ("sync", "classify", "select", "post", "record", "generate_reports", "deliver"):
+        mocks[name].assert_not_called()
+
+
+def test_reconcile_logs_the_summary(caplog):
+    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, write_mode=rc.WRITE_MODE_ENABLED, write_allowlist="pfKv6zwE")
+    patches, _mocks = _reconcile_patches(run)
+    _start(patches)
+    try:
+        with caplog.at_level("INFO"):
+            app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    summary_lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Reconcile summary:")]
+    assert len(summary_lines) == 1
+    for key in ("cohort_evaluated", "not_allowlisted", "writes_attempted", "writes_succeeded", "writes_failed", "pfKv6zwE"):
+        assert key in summary_lines[0], key
+
+
+def test_reconcile_disabled_step_writes_no_report_and_exits_zero():
+    patches, mocks = _reconcile_patches(rc.BobReconciliationRun(status=rc.STEP_DISABLED))
+    _start(patches)
+    try:
+        exit_code = app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+    mocks["reconcile_report"].assert_not_called()
+
+
+@pytest.mark.parametrize("status", [rc.STEP_FAILED, rc.STEP_BOB_SOURCE_UNAVAILABLE])
+def test_reconcile_exits_nonzero_when_the_step_did_not_complete(status):
+    patches, mocks = _reconcile_patches(rc.BobReconciliationRun(status=status, error="x"))
+    _start(patches)
+    try:
+        exit_code = app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 1
+    mocks["reconcile_report"].assert_called_once()  # still leaves a local artifact
+
+
+def test_reconcile_report_failure_does_not_change_the_outcome():
+    patches, _mocks = _reconcile_patches(rc.BobReconciliationRun(status=rc.STEP_COMPLETED), report_error=OSError("disk full"))
+    _start(patches)
+    try:
+        exit_code = app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 0
+
+
+def test_reconcile_step_exception_is_contained():
+    patches, mocks = _reconcile_patches(None)
+    mocks["reconcile"].side_effect = RuntimeError("hibob down")
+    _start(patches)
+    try:
+        exit_code = app_main.main(["reconcile"])
+    finally:
+        _stop(patches)
+
+    assert exit_code == 1
+    assert mocks["reconcile_report"].call_args.args[0].status == rc.STEP_FAILED
+
+
+def test_reconcile_is_a_registered_command_and_run_is_unchanged():
+    assert app_main.COMMANDS["reconcile"] is app_main.cmd_reconcile
+    assert app_main.COMMANDS["run"] is app_main.cmd_run
+    assert "reconcile" in app_main.build_parser().parse_args(["reconcile"]).command

@@ -410,18 +410,56 @@ replayed in `posted_at` order (`id` breaks ties; `created_at` is not used).
   (`build_bob_dates_patch_payload()`), e.g.
   `{"findBy": {"caseId": 123}, "data": {"startDateOfAssignment": "2026-11-01"}}`.
 
-**Write gate.** A real PATCH needs ALL of: (1) `HIBOB_RECONCILIATION_GO_LIVE_AT`
-set; (2) the case in the prospective cohort; (3)
-`HIBOB_RECONCILIATION_WRITE_ENABLED=true` (default false; only
-`true`/`1`/`yes`); (4) `BENIVO_DRY_RUN=false`. `BENIVO_DRY_RUN` alone is not
-enough, because candidate posting already runs with it false. With a gate
-closed the step still calculates everything and reports what WOULD be sent
-(`write_status` `DISABLED` / `DRY_RUN`, `patch_fields`).
+**Write gates.** A real PATCH needs ALL FIVE:
+1. `HIBOB_RECONCILIATION_GO_LIVE_AT` set;
+2. the case in the prospective cohort (authoritative -- nothing widens it);
+3. `HIBOB_RECONCILIATION_WRITE_ENABLED=true` (default false; only
+   `true`/`1`/`yes`);
+4. `BENIVO_DRY_RUN=false` -- not enough alone, because candidate posting
+   already runs with it false;
+5. the `application_eid` authorized by
+   `HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS`: comma-separated exact ids
+   (trimmed, case-sensitive). **Unset, empty or whitespace = NO case
+   authorized** (never "all"). The exact token `ALL` (alone or among ids)
+   authorizes every otherwise-eligible case -- the explicit full-rollout
+   switch. An allowlisted id outside the cohort is never written; it is
+   logged and shown in the summary ("Allowlisted But Not In Cohort").
+
+With any gate closed the WHOLE cohort is still evaluated and reported with
+what WOULD be sent (`patch_fields`, `write_attempted = false`):
+`write_status` `DISABLED` (gate 3), `DRY_RUN` (gate 4) or `NOT_ALLOWLISTED`
+(gates 3+4 open, gate 5 not). The allowlist is reconciliation-only:
+`BENIVO_MAX_CANDIDATES`, `BENIVO_UAT_APPLICATION_EID` and the approved
+batch file stay posting-only and are not read here.
 
 **Comparison vs execution** are separate fields: `result` (above) and
 `write_status`: `NOT_REQUIRED` (no change), `BLOCKED` (fail-closed result),
-`DISABLED`, `DRY_RUN`, `SUCCESS`, `FAILED`, `AUDIT_FAILED`. So the report
-reads e.g. "BOTH_UPDATE_REQUIRED, PATCH SUCCESS".
+`DISABLED`, `DRY_RUN`, `NOT_ALLOWLISTED`, `SUCCESS`, `FAILED`,
+`AUDIT_FAILED`; `write_attempted` is true only once a PATCH request was
+issued. So the report reads e.g. "START_UPDATE_REQUIRED, write enabled,
+NOT_ALLOWLISTED" or "BOTH_UPDATE_REQUIRED, PATCH SUCCESS".
+
+**`python -m app.main reconcile`** runs ONLY this step, through the same
+service and the same five gates: no sync, classify or candidate posting,
+and no Power Automate delivery. It logs a summary (`Reconcile summary:` --
+cohort evaluated, result counts, writes disabled / dry run / not
+allowlisted / attempted / succeeded / failed) and writes a local
+`benivo_reconciliation_report_<UTC>.xlsx` (Executive Summary + "Bob Date
+Reconciliation"). Exit code 1 if the step did not complete. `app.main run`
+still includes the reconciliation exactly as before.
+
+**First UAT canary (operational guidance, not code):** apply
+`migrations/0011`; observe with `HIBOB_RECONCILIATION_WRITE_ENABLED=false`
+and the allowlist empty; re-check the candidate's proposed PATCH right
+before; then set the allowlist to ONE simple Start-only case (planned:
+`pfKv6zwE`, last sent 2026-11-02 -> Bob 2026-11-23; alternative `pGvMnzwo`)
+and `HIBOB_RECONCILIATION_WRITE_ENABLED=true`, and run `reconcile` between
+two timer runs (the timer's `run` applies the same gates). Validate in the
+Benivo UI plus the `UPDATE_BOB_DATES`/`SUCCESS`/204 audit row, and a second
+`reconcile` showing `NO_CHANGE`; then switch writes off again. **Do not use
+p2vYmzwV, p8rYmzwX, pWDYmzwX or pPfYmzws for the first canary:** they would
+currently receive End Date 2026-10-22 (in the past), pending business
+confirmation. That is a business review, not a code rule.
 
 **Audit: `UPDATE_BOB_DATES`.** Each real PATCH attempt appends ONE
 `benivo.post_log` row (append-only, like CREATE_USER/UPDATE_CASE; no PENDING

@@ -17,7 +17,7 @@ via monkeypatch.setenv() + calling the function again.
 
 import os
 from datetime import datetime
-from typing import List, Optional
+from typing import FrozenSet, List, Optional
 
 from dotenv import load_dotenv
 
@@ -178,12 +178,36 @@ def hibob_reconciliation_write_enabled() -> bool:
     """
     Reconciliation-specific Benivo write switch, default False. A real
     HiBob-driven Case date PATCH needs ALL of: HIBOB_RECONCILIATION_GO_LIVE_AT
-    set, the case inside the prospective cohort, this flag true, AND
-    BENIVO_DRY_RUN false. BENIVO_DRY_RUN alone is deliberately not enough:
+    set, the case inside the prospective cohort, this flag true,
+    BENIVO_DRY_RUN false, AND the application_eid authorized by
+    HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS. BENIVO_DRY_RUN alone is deliberately not enough:
     candidate posting already runs with it false, so it cannot be the only
     guard on this separate write path. Only "true"/"1"/"yes" enable it.
     """
     return env_flag("HIBOB_RECONCILIATION_WRITE_ENABLED", default=False)
+
+
+# The only token that authorizes reconciliation writes for EVERY eligible
+# case (exact, case-sensitive). Blank/unset never means "all".
+RECONCILIATION_WRITE_ALL = "ALL"
+
+
+def hibob_reconciliation_write_application_eids() -> FrozenSet[str]:
+    """
+    Reconciliation write allowlist -- the 5th write gate. Comma-separated
+    exact application_eids (each trimmed, case-sensitive, blanks dropped).
+    Unset / empty / whitespace -> frozenset(): NO case may be written.
+    The exact token "ALL" anywhere in the list -> frozenset({"ALL"}): every
+    otherwise-eligible case may be written (explicit full rollout only).
+    It only ever NARROWS writes: it never adds a case to the cohort.
+    """
+    raw = os.getenv("HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS") or ""
+    tokens = frozenset(token.strip() for token in raw.split(",") if token.strip())
+
+    if RECONCILIATION_WRITE_ALL in tokens:
+        return frozenset({RECONCILIATION_WRITE_ALL})
+
+    return tokens
 
 
 def legacy_max_candidates(default: int = 1) -> int:

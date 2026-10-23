@@ -1219,7 +1219,7 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
         go_live_at=_BOB_GO_LIVE,
         write_mode=rc.WRITE_MODE_ENABLED,
         results=[
-            _bob_result("A", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_SUCCESS, patch_fields="startDateOfAssignment", http_status_code=204),
+            _bob_result("A", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_SUCCESS, patch_fields="startDateOfAssignment", http_status_code=204, write_attempted=True),
             _bob_result("B", rc.NO_CHANGE, last_sent_start_date="2026-11-23", start_comparison=rc.COMPARISON_SAME, write_status=rc.WRITE_NOT_REQUIRED),
             _bob_result("C", rc.END_UPDATE_REQUIRED, selected_bob_last_working_day="2027-06-30", end_comparison=rc.COMPARISON_DIFFERENT),
             _bob_result("D", rc.BOTH_UPDATE_REQUIRED, bob_records_found=2, end_comparison=rc.COMPARISON_DIFFERENT),
@@ -1274,6 +1274,7 @@ def test_report_completed_reconciliation_sheet_and_counts(tmp_path, monkeypatch)
     assert rows["L"]["write_status"] == rc.WRITE_AUDIT_FAILED
     assert rows["J"]["error_reason"].startswith("No successful CREATE_USER")
     assert all(r["write_enabled"] is True for r in rows.values())
+    assert rows["A"]["write_attempted"] is True and rows["B"]["write_attempted"] is False
     assert rows["A"]["bob_match_key"] == rc.BOB_MATCH_KEY_ROOT_EMAIL
     assert rows["G"]["bob_match_key"] == rc.BOB_MATCH_KEY_PRIVATE_EMAIL
     assert rows["E"]["bob_match_key"] is None  # blank when unresolved
@@ -1331,3 +1332,66 @@ def test_report_failed_reconciliation_step_is_visible_and_other_sheets_intact(tm
     for sheet in ("Instructions", "Executive Summary", "Ready To Post", "Posting Results", "Payload Preview", "Go-Live Status"):
         assert sheet in wb.sheetnames
     assert "bob" not in " ".join(metrics).lower()  # Power Automate summary metrics unchanged
+
+
+
+def test_report_bob_sheet_distinguishes_comparison_from_not_allowlisted(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+    run = rc.BobReconciliationRun(
+        status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, write_mode=rc.WRITE_MODE_ENABLED, write_allowlist="pfKv6zwE",
+        allowlisted_outside_cohort=["ghost"],
+        results=[
+            _bob_result("pfKv6zwE", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_SUCCESS, write_attempted=True,
+                        patch_fields="startDateOfAssignment", http_status_code=204),
+            _bob_result("pGvMnzwo", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_NOT_ALLOWLISTED, patch_fields="startDateOfAssignment"),
+        ],
+    )
+
+    report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1", bob_reconciliation=run)
+
+    wb, summary = _summary(report_path)
+    ws = wb["Bob Date Reconciliation"]
+    header = [c.value for c in ws[2]]
+    rows = {row[0]: dict(zip(header, row)) for row in ws.iter_rows(min_row=3, values_only=True)}
+    held = rows["pGvMnzwo"]
+    assert (held["result"], held["patch_fields"], held["write_enabled"], held["write_status"], held["write_attempted"]) == (
+        rc.START_UPDATE_REQUIRED, "startDateOfAssignment", True, rc.WRITE_NOT_ALLOWLISTED, False)
+    assert held["selected_bob_start_date"] == "2026-11-23" and held["last_sent_start_date"] == "2026-11-02"
+    assert summary["Reconciliation Write Allowlist"] == "pfKv6zwE"
+    assert summary["Allowlisted But Not In Cohort (never written)"] == "ghost"
+    assert summary["Date PATCH Not Sent (not allowlisted)"].startswith("1 ")
+    assert summary["Date PATCH Succeeded"].startswith("1 ")
+
+
+def test_report_summary_shows_no_case_authorized_for_empty_allowlist(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, _mock_population())
+    run = rc.BobReconciliationRun(status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, write_mode=rc.WRITE_MODE_DISABLED, write_allowlist="")
+
+    report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=False, posting_limit=5, run_id="run-1", bob_reconciliation=run)
+
+    _wb, summary = _summary(report_path)
+    assert summary["Reconciliation Write Allowlist"].startswith("(none")
+
+
+def test_reconciliation_only_report_has_summary_and_bob_sheet_only(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(reporting, "_report_dir", lambda: tmp_path)
+    for name in ("get_all_candidates_for_report", "get_scope_history_map"):
+        monkeypatch.setattr(reporting.candidate_repository, name, MagicMock(side_effect=AssertionError("no candidate reads")))
+    monkeypatch.setattr(reporting.post_log_repository, "get_post_log_rows_for_run", MagicMock(side_effect=AssertionError("no post_log reads")))
+    run = rc.BobReconciliationRun(
+        status=rc.STEP_COMPLETED, go_live_at=_BOB_GO_LIVE, write_mode=rc.WRITE_MODE_ENABLED, write_allowlist="pfKv6zwE",
+        results=[_bob_result("pfKv6zwE", rc.START_UPDATE_REQUIRED, write_status=rc.WRITE_SUCCESS, write_attempted=True,
+                             patch_fields="startDateOfAssignment", http_status_code=204)],
+    )
+
+    path = reporting.generate_reconciliation_report(run, "run-42")
+
+    wb = load_workbook(path)
+    assert path.name.startswith("benivo_reconciliation_report_")
+    assert wb.sheetnames == ["Executive Summary", "Bob Date Reconciliation"]
+    summary = {row[0].value: row[1].value for row in wb["Executive Summary"].iter_rows(min_row=2) if row[0].value}
+    assert summary["Run Id"] == "run-42" and summary["Date PATCH Succeeded"].startswith("1 ")
+    header = [c.value for c in wb["Bob Date Reconciliation"][2]]
+    assert header == reporting.BOB_RECONCILIATION_COLUMNS

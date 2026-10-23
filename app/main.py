@@ -11,8 +11,12 @@ Usage:
     python -m app.main run        -- the full scheduled sequence: sync -> classify -> post ->
                                       HiBob date reconciliation (disabled unless
                                       HIBOB_RECONCILIATION_GO_LIVE_AT is set; Case date PATCH only
-                                      with HIBOB_RECONCILIATION_WRITE_ENABLED=true + BENIVO_DRY_RUN=false)
+                                      with HIBOB_RECONCILIATION_WRITE_ENABLED=true + BENIVO_DRY_RUN=false
+                                      + the case in HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS)
                                       -> report
+    python -m app.main reconcile  -- ONLY the HiBob date reconciliation (no sync, classify or posting),
+                                      same gates as in "run"; logs a summary and writes a local
+                                      reconciliation report (never delivered to Power Automate)
 
 "run" is what a cron/systemd timer on the VM should call. The last two
 steps of "post"/"run" (post_log write + candidate status update) only
@@ -30,7 +34,7 @@ from typing import Any, Dict, List, Optional
 
 from app import config
 from app.logging_config import configure_logging
-from app.models.bob_reconciliation import STEP_FAILED, BobReconciliationRun
+from app.models.bob_reconciliation import STEP_COMPLETED, STEP_DISABLED, STEP_FAILED, BobReconciliationRun
 from app.services import (
     bob_reconciliation_service,
     classification_service,
@@ -219,12 +223,36 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reconcile(_args: argparse.Namespace) -> int:
+    """
+    Operational entry point for controlled validation (e.g. a one-case
+    canary via HIBOB_RECONCILIATION_WRITE_APPLICATION_EIDS): runs ONLY the
+    HiBob date reconciliation through the same service and the same five
+    write gates as "run". Never syncs, classifies or posts candidates, and
+    never delivers a report to Power Automate -- only a local Excel
+    reconciliation report. Exit 1 if the step did not complete.
+    """
+    run_id = str(uuid.uuid4())
+    logger.info("Reconcile started: run_id=%s", run_id)
+    run = _run_bob_reconciliation(run_id)
+    logger.info("Reconcile summary: %s", bob_reconciliation_service.summarize_run(run))
+
+    if run.status != STEP_DISABLED:
+        try:
+            reporting_service.generate_reconciliation_report(run, run_id)
+        except Exception:
+            logger.exception("Reconciliation report generation failed (reconciliation result above is unaffected).")
+
+    return 0 if run.status in (STEP_COMPLETED, STEP_DISABLED) else 1
+
+
 COMMANDS = {
     "sync": cmd_sync,
     "classify": cmd_classify,
     "report": cmd_report,
     "post": cmd_post,
     "run": cmd_run,
+    "reconcile": cmd_reconcile,
 }
 
 
