@@ -9,6 +9,8 @@ Usage:
                                    -- same posting behavior; the local Excel report is still generated,
                                       but the Power Automate delivery attempt is skipped for this run only
     python -m app.main run        -- the full scheduled sequence: sync -> classify -> post ->
+                                      enrichment retry (disabled unless BENIVO_ENRICHMENT_RETRY_SINCE
+                                      and a Recruiter/Agency flag are set) ->
                                       HiBob date reconciliation (disabled unless
                                       HIBOB_RECONCILIATION_GO_LIVE_AT is set; Case date PATCH only
                                       with HIBOB_RECONCILIATION_WRITE_ENABLED=true + BENIVO_DRY_RUN=false
@@ -38,6 +40,7 @@ from app.models.bob_reconciliation import STEP_COMPLETED, STEP_DISABLED, STEP_FA
 from app.services import (
     bob_reconciliation_service,
     classification_service,
+    enrichment_retry_service,
     posting_service,
     report_delivery_service,
     reporting_service,
@@ -98,6 +101,21 @@ def _select_and_post(run_id: str, force_dry_run: Optional[bool] = None):
         )
 
     return candidates, results, dry_run, posting_limit
+
+
+def _run_enrichment_retry(run_id: str, dry_run: bool) -> Optional[Dict[str, Any]]:
+    """
+    Retry owed Recruiter/Agency enrichment for cases this automation created
+    (see enrichment_retry_service.py). Runs after posting in "post"/"run"
+    only -- never in "report". Disabled unless a flag and
+    BENIVO_ENRICHMENT_RETRY_SINCE are set. Never raises: a failure here is
+    logged and cannot affect posting, reconciliation or the report.
+    """
+    try:
+        return enrichment_retry_service.retry_enrichment(run_id, dry_run)
+    except Exception:
+        logger.exception("Enrichment retry step failed; continuing.")
+        return None
 
 
 def _run_bob_reconciliation(run_id: str) -> BobReconciliationRun:
@@ -193,6 +211,7 @@ def cmd_post(args: argparse.Namespace) -> int:
     """
     run_id = str(uuid.uuid4())
     candidates, _results, dry_run, posting_limit = _select_and_post(run_id)
+    _run_enrichment_retry(run_id, dry_run)
     _generate_and_deliver_report(
         candidates, dry_run, posting_limit, run_id, deliver=not args.no_report_delivery
     )
@@ -216,6 +235,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     candidates, _results, dry_run, posting_limit = _select_and_post(run_id)
+    _run_enrichment_retry(run_id, dry_run)
     bob_reconciliation = _run_bob_reconciliation(run_id)
     _generate_and_deliver_report(
         candidates, dry_run, posting_limit, run_id, sync_metrics=sync_metrics, bob_reconciliation=bob_reconciliation

@@ -87,6 +87,19 @@ ACTION_UPDATE_CASE = "UPDATE_CASE"
 # (POSTING_RESULT_ACTIONS) because it is not a candidate posting.
 ACTION_UPDATE_BOB_DATES = "UPDATE_BOB_DATES"
 
+# Post-create enrichment calls, each made (when enabled) after a successful
+# create-user and audited as its own post_log row, independent of
+# UPDATE_CASE -- see app/services/case_enrichment_service.py. One-shot per
+# application like UPDATE_CASE: the terminal-status unique index (migrations/
+# 0006, and 0011 which only exempts UPDATE_BOB_DATES) allows at most one
+# SUCCESS per (application_eid, action), so a FAILED row can be retried
+# later but a successful one is never duplicated. Not in
+# POSTING_RESULT_ACTIONS: the Posting Results sheet is unchanged.
+#   UPDATE_CASE_RECRUITER     -- PATCH /clients/v1/Case, contactRolesByType.Recruiter
+#   UPDATE_CLIENT_FORM_AGENCY -- POST /v3/api/ClientForm, Recruitment Agency field
+ACTION_UPDATE_CASE_RECRUITER = "UPDATE_CASE_RECRUITER"
+ACTION_UPDATE_CLIENT_FORM_AGENCY = "UPDATE_CLIENT_FORM_AGENCY"
+
 # The candidate-posting actions shown in the "Posting Results" report sheet.
 POSTING_RESULT_ACTIONS = (ACTION_CREATE_USER, ACTION_UPDATE_CASE)
 

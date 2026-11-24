@@ -1,11 +1,13 @@
 """Read/write access to benivo.post_log -- the permanent, append-only audit trail."""
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
 import psycopg2.extras
 
 from app.clients.database_client import db_cursor, transaction
 from app.models.domain import ACTION_CREATE_USER, POSTING_RESULT_ACTIONS, TERMINAL_POST_LOG_STATUSES
+from app.repositories.candidate_repository import PRIMARY_RECRUITER_FIELD
 
 
 def get_terminal_post_log_application_eids() -> Set[str]:
@@ -52,6 +54,71 @@ def get_post_log_rows_for_run(run_id: str) -> List[Dict[str, Any]]:
 
     with db_cursor() as cur:
         cur.execute(query, {"run_id": run_id, "actions": list(POSTING_RESULT_ACTIONS)})
+        return [dict(row) for row in cur.fetchall()]
+
+
+def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_attempts: int) -> List[Dict[str, Any]]:
+    """
+    Cases owed one post-create enrichment `action` (UPDATE_CASE_RECRUITER /
+    UPDATE_CLIENT_FORM_AGENCY), oldest first. A case qualifies only if ALL:
+      - it has a CREATE_USER/SUCCESS row (a case THIS automation created --
+        ALREADY_EXISTS is deliberately excluded, see enrichment_retry_service)
+        with a stored benivo_assignment_id (= Benivo caseId/memberId),
+        posted at or after `since`;
+      - no SUCCESS row exists for (application_eid, action) -- a successful
+        enrichment is never repeated;
+      - no row for that action was already written in THIS run (the inline
+        attempt right after create-user is not immediately re-sent);
+      - fewer than `max_attempts` FAILED rows exist for that action.
+    The terminal-status unique index guarantees at most one CREATE_USER/
+    SUCCESS per application_eid, so the join cannot fan out. Returns the
+    source fields the enrichment needs (agency_name, primary_recruiter) plus
+    the identity columns its audit row carries. Read-only.
+    """
+    query = f"""
+        SELECT cu.application_eid, cu.benivo_assignment_id AS case_id,
+               c.candidate_eid, c.email, c.is_vip, c.agency_name,
+               {PRIMARY_RECRUITER_FIELD},
+               (
+                   SELECT COUNT(*) FROM benivo.post_log f
+                   WHERE f.application_eid = cu.application_eid
+                     AND f.action = %(action)s AND f.status = 'FAILED'
+               ) AS failed_attempts
+        FROM benivo.post_log cu
+        JOIN benivo.candidates c ON c.application_eid = cu.application_eid
+        WHERE cu.action = %(create_action)s
+          AND cu.status = 'SUCCESS'
+          AND cu.benivo_assignment_id IS NOT NULL
+          AND cu.posted_at >= %(since)s
+          AND NOT EXISTS (
+              SELECT 1 FROM benivo.post_log s
+              WHERE s.application_eid = cu.application_eid
+                AND s.action = %(action)s AND s.status = 'SUCCESS'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM benivo.post_log r
+              WHERE r.application_eid = cu.application_eid
+                AND r.action = %(action)s AND r.run_id = %(run_id)s
+          )
+          AND (
+              SELECT COUNT(*) FROM benivo.post_log f
+              WHERE f.application_eid = cu.application_eid
+                AND f.action = %(action)s AND f.status = 'FAILED'
+          ) < %(max_attempts)s
+        ORDER BY cu.posted_at, cu.application_eid
+    """
+
+    with db_cursor() as cur:
+        cur.execute(
+            query,
+            {
+                "action": action,
+                "create_action": ACTION_CREATE_USER,
+                "since": since,
+                "run_id": run_id,
+                "max_attempts": max_attempts,
+            },
+        )
         return [dict(row) for row in cur.fetchall()]
 
 

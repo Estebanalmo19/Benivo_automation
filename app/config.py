@@ -51,6 +51,10 @@ BENIVO_CREATE_USER_URL = os.getenv("BENIVO_CREATE_USER_URL")
 BENIVO_USER_LOOKUP_URL = os.getenv("BENIVO_USER_LOOKUP_URL")
 BENIVO_CASE_URL = os.getenv("BENIVO_CASE_URL")
 
+# Optional: only required when BENIVO_AGENCY_SYNC_ENABLED=true (validate()
+# enforces that). POST /v3/api/ClientForm -- Recruitment Agency.
+BENIVO_CLIENT_FORM_URL = os.getenv("BENIVO_CLIENT_FORM_URL")
+
 REQUIRED_SETTINGS = {
     "DB_HOST": DB_HOST,
     "DB_PORT": DB_PORT,
@@ -84,6 +88,17 @@ def validate() -> None:
 
     if BENIVO_GRANT_TYPE != "client_credentials":
         raise RuntimeError("BENIVO_GRANT_TYPE must be exactly 'client_credentials'.")
+
+    if benivo_agency_sync_enabled():
+        missing_agency = []
+        if not BENIVO_CLIENT_FORM_URL:
+            missing_agency.append("BENIVO_CLIENT_FORM_URL")
+        if benivo_agency_client_form_field_id() is None:
+            missing_agency.append("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID (positive integer)")
+        if missing_agency:
+            raise RuntimeError(
+                "BENIVO_AGENCY_SYNC_ENABLED=true but missing/invalid: " + ", ".join(missing_agency) + "."
+            )
 
 
 # --- Execution behavior (optional, dynamic -- read fresh every call) ---------
@@ -208,6 +223,74 @@ def hibob_reconciliation_write_application_eids() -> FrozenSet[str]:
         return frozenset({RECONCILIATION_WRITE_ALL})
 
     return tokens
+
+
+def benivo_recruiter_sync_enabled() -> bool:
+    """
+    Default False. When true, a successful create-user is followed by a
+    Case PATCH setting contactRolesByType.Recruiter from Jobvite's
+    primaryRecruiter -- see app/services/case_enrichment_service.py. Still
+    gated by BENIVO_DRY_RUN (dry run never calls Benivo).
+    """
+    return env_flag("BENIVO_RECRUITER_SYNC_ENABLED", default=False)
+
+
+def benivo_agency_sync_enabled() -> bool:
+    """
+    Default False. When true, a successful create-user is followed by a
+    ClientForm POST setting the Recruitment Agency field from
+    candidates.agency_name. Requires BENIVO_CLIENT_FORM_URL and
+    BENIVO_AGENCY_CLIENT_FORM_FIELD_ID (validate() fails fast otherwise).
+    """
+    return env_flag("BENIVO_AGENCY_SYNC_ENABLED", default=False)
+
+
+def benivo_agency_client_form_field_id() -> Optional[int]:
+    """
+    Benivo ClientForm fieldId of "Recruitment Agency" -- 251 in UAT
+    (confirmed 2026-11 from the UI's own ClientForm request). Environment-
+    driven because client-form field ids are per-environment configuration,
+    not confirmed to be identical in Production. None if unset/invalid.
+    """
+    raw = (os.getenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID") or "").strip()
+
+    if not raw.isdigit() or int(raw) <= 0:
+        return None
+
+    return int(raw)
+
+
+def benivo_enrichment_retry_since() -> Optional[datetime]:
+    """
+    Enrichment retry cohort boundary, ISO 8601 WITH a timezone (e.g.
+    "2026-12-01T00:00:00Z"). Unset by default -- while unset the retry step
+    does not run at all (inline enrichment right after create-user is
+    unaffected). Once set, only cases whose CREATE_USER/SUCCESS row has
+    posted_at >= this value are retried: without a boundary, enabling a
+    flag would back-fill every historical case (146 as of 2026-11-24) and
+    could overwrite values Mobility set manually in Benivo. A malformed or
+    timezone-less value raises ValueError (fails the retry step only).
+    """
+    raw = os.getenv("BENIVO_ENRICHMENT_RETRY_SINCE")
+
+    if not raw or not raw.strip():
+        return None
+
+    value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+
+    if value.tzinfo is None:
+        raise ValueError("BENIVO_ENRICHMENT_RETRY_SINCE must include a timezone (e.g. a trailing 'Z').")
+
+    return value
+
+
+def benivo_enrichment_max_attempts(default: int = 5) -> int:
+    """
+    Default 5. A case/action with this many FAILED audit rows is no longer
+    retried automatically (a permanent 4xx would otherwise be re-sent every
+    run forever); it stays visible in post_log for manual follow-up.
+    """
+    return env_positive_int("BENIVO_ENRICHMENT_MAX_ATTEMPTS", default=default)
 
 
 def legacy_max_candidates(default: int = 1) -> int:

@@ -43,6 +43,14 @@ MOBILITY_SUPPORT_SUBQUERY = """(
         LIMIT 1
     ) AS mobility_support"""
 
+# Jobvite application.job.primaryRecruiter (jsonb object: firstName/
+# lastName/userId/userName), read from benivo.candidates.source_payload --
+# the full raw Jobvite payload the sync already refreshes every run -- so no
+# new column/migration is needed. Selected ONLY by the two posting queries
+# (get_ready_candidates(), get_candidate_by_application_eid()); reporting
+# queries are deliberately unchanged. See case_enrichment_service.py.
+PRIMARY_RECRUITER_FIELD = "c.source_payload->'application'->'job'->'primaryRecruiter' AS primary_recruiter"
+
 READY_CANDIDATE_FIELDS = f"""
     c.id, c.application_eid, c.candidate_eid, c.email, c.first_name, c.last_name,
     c.job_title, c.requisition_id, c.workplace, c.host_country, c.host_city,
@@ -51,7 +59,8 @@ READY_CANDIDATE_FIELDS = f"""
     c.home_country, c.home_state_province, c.home_city, c.country_of_birth,
     c.citizenship, c.employee_id, c.billing_entity, c.host_legal_entity,
     c.host_business_unit, c.current_country, c.agency_name,
-    {DEALER_SHUFFLER_SUBQUERY}
+    {DEALER_SHUFFLER_SUBQUERY},
+    {PRIMARY_RECRUITER_FIELD}
 """
 
 REPORTING_FIELDS = f"""
@@ -330,7 +339,7 @@ def get_workplace_and_first_seen(application_eids: List[str]) -> List[Dict[str, 
 def get_candidate_by_application_eid(application_eid: str) -> Optional[Dict[str, Any]]:
     """Fetch one candidate by application_eid regardless of eligibility -- used for explicit UAT candidate validation."""
     query = f"""
-        SELECT {FULL_REPORT_FIELDS}
+        SELECT {FULL_REPORT_FIELDS}, {PRIMARY_RECRUITER_FIELD}
         FROM benivo.candidates c
         WHERE c.application_eid = %(application_eid)s
     """
