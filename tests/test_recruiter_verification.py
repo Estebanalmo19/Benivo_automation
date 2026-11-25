@@ -64,7 +64,8 @@ def _candidate():
         "application_eid": "APP-V", "candidate_eid": "CAND-V", "email": "canary@example.com",
         "first_name": "Benivo", "last_name": "Integration Canary", "workplace": "UAE", "is_vip": False,
         "start_date": datetime.date(2027, 2, 1), "home_country": "Serbia", "job_title": "Game Presenter",
-        "primary_recruiter": {"firstName": "Automation", "lastName": "Recruiter Canary", "userName": SENT["email"]},
+        "assigned_recruiter_email": SENT["email"],
+        "job_recruiters": [{"firstName": "Automation", "lastName": "Recruiter Canary", "userName": SENT["email"]}],
     }
 
 
@@ -205,7 +206,8 @@ def _store(monkeypatch):
     store.add_posted_case(
         application_eid="APP-V", case_id=CASE_ID,
         posted_at=datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc),
-        primary_recruiter={"firstName": "Automation", "lastName": "Recruiter Canary", "userName": SENT["email"]},
+        assigned_recruiter_email=SENT["email"],
+        job_recruiters=[{"firstName": "Automation", "lastName": "Recruiter Canary", "userName": SENT["email"]}],
     )
     monkeypatch.setattr(post_log_repository, "get_enrichment_retry_cohort", store.cohort)
     monkeypatch.setattr(post_log_repository, "record_post_log_row", store.record)

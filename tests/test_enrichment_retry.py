@@ -54,7 +54,8 @@ class FakePostLog:
                           "benivo_assignment_id": case_id, "posted_at": posted_at, "run_id": "run-0"})
         self.candidates[application_eid] = {
             "candidate_eid": "CAND-1", "email": "jane@example.com", "is_vip": False, "agency_name": None,
-            "primary_recruiter": {"firstName": "Mapping", "lastName": "RecruiterTest", "userName": "mapping.recruiter.test@example.com"},
+            "assigned_recruiter_email": "mapping.recruiter.test@example.com",
+            "job_recruiters": [{"firstName": "Mapping", "lastName": "RecruiterTest", "userName": "mapping.recruiter.test@example.com"}],
             **candidate,
         }
 
@@ -341,7 +342,7 @@ def test_report_command_never_runs_retry():
 
 def test_7_dry_run_reports_but_sends_and_writes_nothing(store, recruiter_on, agency_on, monkeypatch):
     store.add_posted_case(agency_name="Randstad Romania")
-    store.add_posted_case(application_eid="APP-2", case_id=1013753, primary_recruiter=None)
+    store.add_posted_case(application_eid="APP-2", case_id=1013753, assigned_recruiter_email=None)
     token = MagicMock()
     monkeypatch.setattr(benivo_client, "get_access_token", token)
     rows_before = list(store.rows)
@@ -391,7 +392,7 @@ def test_max_attempts_stops_automatic_retry(store, recruiter_on, monkeypatch):
 
 
 def test_missing_source_is_skipped_without_audit_row(store, recruiter_on):
-    store.add_posted_case(primary_recruiter={"firstName": "A", "lastName": "B", "userId": "x"})
+    store.add_posted_case(job_recruiters=[{"firstName": "A", "lastName": "B", "userName": "someone.else@example.com"}])
 
     summary, _, mock_patch, _ = _run("run-2")
 
@@ -453,7 +454,8 @@ def test_cohort_sql_encodes_every_selection_rule():
     assert "s.action = %(action)s AND s.status = 'SUCCESS'" in flat
     assert "r.action = %(action)s AND r.run_id = %(run_id)s" in flat
     assert "< %(max_attempts)s" in flat
-    assert "AS primary_recruiter" in flat
+    assert "AS assigned_recruiter_email" in flat
+    assert "AS job_recruiters" in flat
     assert params == {"action": RECRUITER, "create_action": "CREATE_USER", "since": SINCE, "run_id": "run-9", "max_attempts": 5}
 
 

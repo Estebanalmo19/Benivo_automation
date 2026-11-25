@@ -7,7 +7,7 @@ import psycopg2.extras
 
 from app.clients.database_client import db_cursor, transaction
 from app.models.domain import ACTION_CREATE_USER, POSTING_RESULT_ACTIONS, TERMINAL_POST_LOG_STATUSES
-from app.repositories.candidate_repository import PRIMARY_RECRUITER_FIELD
+from app.repositories.candidate_repository import RECRUITER_SOURCE_FIELDS
 
 
 def get_terminal_post_log_application_eids() -> Set[str]:
@@ -72,13 +72,13 @@ def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_a
       - fewer than `max_attempts` FAILED rows exist for that action.
     The terminal-status unique index guarantees at most one CREATE_USER/
     SUCCESS per application_eid, so the join cannot fan out. Returns the
-    source fields the enrichment needs (agency_name, primary_recruiter) plus
+    source fields the enrichment needs (agency_name, assigned_recruiter_email, job_recruiters) plus
     the identity columns its audit row carries. Read-only.
     """
     query = f"""
         SELECT cu.application_eid, cu.benivo_assignment_id AS case_id,
                c.candidate_eid, c.email, c.is_vip, c.agency_name,
-               {PRIMARY_RECRUITER_FIELD},
+               {RECRUITER_SOURCE_FIELDS},
                (
                    SELECT COUNT(*) FROM benivo.post_log f
                    WHERE f.application_eid = cu.application_eid

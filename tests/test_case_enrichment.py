@@ -25,13 +25,21 @@ EXECUTION_TIMESTAMP = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.u
 CASE_ID = 1013752
 REFDATA = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
 
-# Real Jobvite shape (confirmed 2026-11-24): no "email" key, userName holds it.
+# Real Jobvite job.recruiters[] entry shape (confirmed 2026-11-24): no
+# "email" key, userName holds it.
 JOBVITE_RECRUITER = {
     "firstName": "Mapping",
     "lastName": "RecruiterTest",
     "userId": "sex7YlwG",
     "userName": "mapping.recruiter.test@example.com",
 }
+
+# Application pZeYGzwV (UAT 2026-11-25), anonymised domain: the requisition's
+# primaryRecruiter (Rodel Tahir) is NOT the recruiter assigned to the
+# candidate (customField fieldCode=recruiter -> Rashma Rani).
+PRIMARY_RECRUITER = {"userId": "sHl4dmwa", "lastName": "Tahir", "userName": "rodel.tahir@example.com", "firstName": "Rodel"}
+ASSIGNED_RECRUITER = {"userId": "sNLchmwS", "lastName": "Rani", "userName": "rashma.rani@example.com", "firstName": "Rashma"}
+PZEYGZWV_JOB_RECRUITERS = [PRIMARY_RECRUITER, ASSIGNED_RECRUITER]
 
 
 def _case_get_response(roles, status_code=200):
@@ -84,7 +92,8 @@ def _candidate(**overrides):
         "job_title": "Game Presenter",
         "home_country": "Serbia",
         "phone_number": "+40 712 345 678",
-        "primary_recruiter": dict(JOBVITE_RECRUITER),
+        "assigned_recruiter_email": JOBVITE_RECRUITER["userName"],
+        "job_recruiters": [dict(JOBVITE_RECRUITER)],
         "agency_name": None,
     }
     candidate.update(overrides)
@@ -128,54 +137,87 @@ def _enrichment(result, action):
 # Recruiter -- pure resolution / payload
 # ---------------------------------------------------------------------------
 
-def test_1_complete_primary_recruiter_resolves_to_name_and_email():
-    recruiter, reason = enrichment.resolve_primary_recruiter(JOBVITE_RECRUITER)
+def test_1_assigned_recruiter_resolves_to_name_and_email():
+    recruiter, reason = enrichment.resolve_assigned_recruiter(JOBVITE_RECRUITER["userName"], [JOBVITE_RECRUITER])
 
     assert reason is None
     assert recruiter == {"name": "Mapping RecruiterTest", "email": "mapping.recruiter.test@example.com"}
 
 
-def test_2_first_and_last_name_become_one_normalized_name():
-    recruiter, _ = enrichment.resolve_primary_recruiter(
-        {"firstName": "  Ana  Maria ", "lastName": " Popescu\tIonescu ", "userName": " Ana.Popescu@Arrise.com "}
+def test_pzeygzwv_assigned_recruiter_differs_from_primary_recruiter():
+    recruiter, reason = enrichment.resolve_assigned_recruiter("rashma.rani@example.com", PZEYGZWV_JOB_RECRUITERS)
+
+    assert reason is None
+    assert recruiter == {"name": "Rashma Rani", "email": "rashma.rani@example.com"}
+
+
+def test_assigned_recruiter_same_as_primary_recruiter():
+    recruiter, reason = enrichment.resolve_assigned_recruiter("rodel.tahir@example.com", PZEYGZWV_JOB_RECRUITERS)
+
+    assert reason is None
+    assert recruiter == {"name": "Rodel Tahir", "email": "rodel.tahir@example.com"}
+
+
+def test_2_email_matched_case_insensitively_and_name_normalized():
+    recruiter, reason = enrichment.resolve_assigned_recruiter(
+        "  Ana.Popescu@ARRISE.com ",
+        [{"firstName": "  Ana  Maria ", "lastName": " Popescu	Ionescu ", "userName": " ana.POPESCU@Arrise.com "}],
     )
 
-    assert recruiter["name"] == "Ana Maria Popescu Ionescu"
-    assert recruiter["email"] == "ana.popescu@arrise.com"
+    assert reason is None
+    assert recruiter == {"name": "Ana Maria Popescu Ionescu", "email": "ana.popescu@arrise.com"}
 
 
-def test_explicit_email_key_preferred_over_username():
-    recruiter, _ = enrichment.resolve_primary_recruiter(
-        {"firstName": "A", "lastName": "B", "email": "real@example.com", "userName": "login@example.com"}
-    )
-    assert recruiter["email"] == "real@example.com"
-
-
-@pytest.mark.parametrize("email_fields", [{}, {"userName": ""}, {"userName": "sex7YlwG"}, {"email": "  ", "userName": None}])
-def test_3_missing_or_non_email_recruiter_email_is_omitted(email_fields):
-    recruiter, reason = enrichment.resolve_primary_recruiter({"firstName": "A", "lastName": "B", **email_fields})
+@pytest.mark.parametrize("assigned", [None, "", "   ", "sex7YlwG", 123])
+def test_3_missing_or_non_email_assigned_recruiter_is_skipped(assigned):
+    recruiter, reason = enrichment.resolve_assigned_recruiter(assigned, PZEYGZWV_JOB_RECRUITERS)
 
     assert recruiter is None
-    assert "email" in reason
+    assert "assigned recruiter" in reason
+
+
+@pytest.mark.parametrize("job_recruiters", [[PRIMARY_RECRUITER], [], None, "x", [None, "x"]])
+def test_assigned_recruiter_not_in_job_recruiters_is_skipped_never_primary(job_recruiters):
+    recruiter, reason = enrichment.resolve_assigned_recruiter("rashma.rani@example.com", job_recruiters)
+
+    assert recruiter is None
+    assert "not found" in reason
 
 
 @pytest.mark.parametrize("first_name", [None, "", "   "])
-def test_4_missing_first_name_is_omitted(first_name):
-    recruiter, reason = enrichment.resolve_primary_recruiter({**JOBVITE_RECRUITER, "firstName": first_name})
+def test_4_missing_first_name_is_skipped(first_name):
+    recruiter, reason = enrichment.resolve_assigned_recruiter(
+        "rashma.rani@example.com", [PRIMARY_RECRUITER, {**ASSIGNED_RECRUITER, "firstName": first_name}]
+    )
     assert recruiter is None
     assert "firstName" in reason
 
 
 @pytest.mark.parametrize("last_name", [None, "", "   "])
-def test_5_missing_last_name_is_omitted(last_name):
-    recruiter, reason = enrichment.resolve_primary_recruiter({**JOBVITE_RECRUITER, "lastName": last_name})
+def test_5_missing_last_name_is_skipped(last_name):
+    recruiter, reason = enrichment.resolve_assigned_recruiter(
+        "rashma.rani@example.com", [PRIMARY_RECRUITER, {**ASSIGNED_RECRUITER, "lastName": last_name}]
+    )
     assert recruiter is None
     assert "lastName" in reason
 
 
-@pytest.mark.parametrize("value", [None, [], "Stef Aird"])
-def test_no_recruiter_object_is_omitted(value):
-    recruiter, reason = enrichment.resolve_primary_recruiter(value)
+def test_ambiguous_job_recruiter_match_is_skipped():
+    recruiter, reason = enrichment.resolve_assigned_recruiter(
+        "rashma.rani@example.com", [ASSIGNED_RECRUITER, {**ASSIGNED_RECRUITER, "lastName": "Other"}]
+    )
+    assert recruiter is None
+    assert "multiple" in reason
+
+
+def test_sourcer_and_primary_recruiter_keys_are_ignored():
+    candidate = _candidate(
+        assigned_recruiter_email=None,
+        job_recruiters=PZEYGZWV_JOB_RECRUITERS,
+        primary_recruiter=PRIMARY_RECRUITER,
+        sourcer="rashma.rani@example.com",
+    )
+    recruiter, reason = enrichment.resolve_candidate_recruiter(candidate)
     assert recruiter is None
     assert reason
 
@@ -223,12 +265,34 @@ def test_1_recruiter_patch_sent_after_create_and_case_update(recruiter_on):
     assert update["case_id"] == CASE_ID
 
 
-@pytest.mark.parametrize("primary_recruiter", [None, {"firstName": "A", "lastName": "B", "userId": "x"}])
-def test_3_6_incomplete_or_missing_recruiter_skips_patch_and_posting_succeeds(recruiter_on, caplog, primary_recruiter):
+def test_pzeygzwv_patch_sends_assigned_recruiter_not_primary(recruiter_on, recruiter_read_back):
+    rashma = {"type": "Recruiter", "name": "Rashma Rani", "email": "rashma.rani@example.com"}
+    recruiter_read_back.return_value = _case_get_response([rashma])
+    candidate = _candidate(
+        application_eid="pZeYGzwV",
+        assigned_recruiter_email="Rashma.Rani@example.com ",
+        job_recruiters=PZEYGZWV_JOB_RECRUITERS,
+    )
+
+    result, _mock_post, mock_patch = _run(candidate, [_response(200, {}), _response(204)], _post_side_effect())
+
+    sent = mock_patch.call_args_list[1].kwargs["json"]["data"]["contactRolesByType"]["Recruiter"]
+    assert sent == {"name": "Rashma Rani", "email": "rashma.rani@example.com"}
+    assert "Rodel" not in json.dumps(mock_patch.call_args_list[1].kwargs["json"])
+    assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"assigned_recruiter_email": None},
+        {"job_recruiters": [{"firstName": "A", "lastName": "B", "userName": "someone.else@example.com"}]},
+        {"job_recruiters": [{**JOBVITE_RECRUITER, "lastName": None}]},
+    ],
+)
+def test_3_6_incomplete_or_missing_recruiter_skips_patch_and_posting_succeeds(recruiter_on, caplog, overrides):
     with caplog.at_level(logging.WARNING, logger="app.services.posting_service"):
-        result, _mock_post, mock_patch = _run(
-            _candidate(primary_recruiter=primary_recruiter), [_response(200, {})], _post_side_effect()
-        )
+        result, _mock_post, mock_patch = _run(_candidate(**overrides), [_response(200, {})], _post_side_effect())
 
     assert result["outcome"] == "success"
     assert result["benivo_user_id"] == 607336
@@ -552,10 +616,15 @@ def test_validate_passes_when_agency_enabled_and_configured(monkeypatch):
     config.validate()
 
 
-def test_posting_queries_select_primary_recruiter_reporting_queries_do_not():
-    assert candidate_repository.PRIMARY_RECRUITER_FIELD in candidate_repository.READY_CANDIDATE_FIELDS
-    assert "primary_recruiter" not in candidate_repository.REPORTING_FIELDS
-    assert "primary_recruiter" not in candidate_repository.FULL_REPORT_FIELDS
+def test_posting_queries_select_assigned_recruiter_reporting_queries_do_not():
+    fields = candidate_repository.RECRUITER_SOURCE_FIELDS
+    assert fields in candidate_repository.READY_CANDIDATE_FIELDS
+    assert "fieldCode' = 'recruiter'" in fields
+    assert "primaryRecruiter" not in fields
+    assert "sourcer" not in fields
+    for column in ("assigned_recruiter_email", "job_recruiters"):
+        assert column not in candidate_repository.REPORTING_FIELDS
+        assert column not in candidate_repository.FULL_REPORT_FIELDS
 
     cursor = MagicMock()
     cursor.fetchone.return_value = None
@@ -564,4 +633,5 @@ def test_posting_queries_select_primary_recruiter_reporting_queries_do_not():
     with patch("app.repositories.candidate_repository.db_cursor", return_value=context_manager):
         candidate_repository.get_candidate_by_application_eid("APP-1")
 
-    assert "AS primary_recruiter" in cursor.execute.call_args.args[0]
+    assert "AS assigned_recruiter_email" in cursor.execute.call_args.args[0]
+    assert "AS job_recruiters" in cursor.execute.call_args.args[0]

@@ -43,13 +43,24 @@ MOBILITY_SUPPORT_SUBQUERY = """(
         LIMIT 1
     ) AS mobility_support"""
 
-# Jobvite application.job.primaryRecruiter (jsonb object: firstName/
-# lastName/userId/userName), read from benivo.candidates.source_payload --
+# Recruiter enrichment source, read from benivo.candidates.source_payload --
 # the full raw Jobvite payload the sync already refreshes every run -- so no
-# new column/migration is needed. Selected ONLY by the two posting queries
-# (get_ready_candidates(), get_candidate_by_application_eid()); reporting
-# queries are deliberately unchanged. See case_enrichment_service.py.
-PRIMARY_RECRUITER_FIELD = "c.source_payload->'application'->'job'->'primaryRecruiter' AS primary_recruiter"
+# new column/migration is needed: the candidate's ASSIGNED recruiter email
+# (application.customField fieldCode='recruiter') and the requisition's
+# recruiter list (application.job.recruiters) it is resolved against. NOT
+# job.primaryRecruiter (the requisition's recruiter, may be someone else).
+# Selected ONLY by the posting/enrichment queries; reporting queries are
+# deliberately unchanged. See case_enrichment_service.py.
+RECRUITER_SOURCE_FIELDS = """(
+        SELECT cf->>'value'
+        FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(c.source_payload->'application'->'customField') = 'array'
+                 THEN c.source_payload->'application'->'customField' ELSE '[]'::jsonb END
+        ) cf
+        WHERE cf->>'fieldCode' = 'recruiter'
+        LIMIT 1
+    ) AS assigned_recruiter_email,
+    c.source_payload->'application'->'job'->'recruiters' AS job_recruiters"""
 
 READY_CANDIDATE_FIELDS = f"""
     c.id, c.application_eid, c.candidate_eid, c.email, c.first_name, c.last_name,
@@ -60,7 +71,7 @@ READY_CANDIDATE_FIELDS = f"""
     c.citizenship, c.employee_id, c.billing_entity, c.host_legal_entity,
     c.host_business_unit, c.current_country, c.agency_name,
     {DEALER_SHUFFLER_SUBQUERY},
-    {PRIMARY_RECRUITER_FIELD}
+    {RECRUITER_SOURCE_FIELDS}
 """
 
 REPORTING_FIELDS = f"""
@@ -339,7 +350,7 @@ def get_workplace_and_first_seen(application_eids: List[str]) -> List[Dict[str, 
 def get_candidate_by_application_eid(application_eid: str) -> Optional[Dict[str, Any]]:
     """Fetch one candidate by application_eid regardless of eligibility -- used for explicit UAT candidate validation."""
     query = f"""
-        SELECT {FULL_REPORT_FIELDS}, {PRIMARY_RECRUITER_FIELD}
+        SELECT {FULL_REPORT_FIELDS}, {RECRUITER_SOURCE_FIELDS}
         FROM benivo.candidates c
         WHERE c.application_eid = %(application_eid)s
     """

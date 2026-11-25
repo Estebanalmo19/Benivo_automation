@@ -437,13 +437,13 @@ def _enrichment_result(action: str, case_id: Any, request_payload: Dict[str, Any
 def sync_recruiter(access_token: str, candidate: Dict[str, Any], case_id: Any) -> Optional[Dict[str, Any]]:
     """
     Recruiter contact role (see case_enrichment_service.py). None when
-    disabled or when Jobvite's primaryRecruiter is incomplete -- the latter
+    disabled or when Jobvite's assigned recruiter cannot be resolved -- the latter
     is logged as a WARNING and nothing is sent (never a guessed value).
     """
     if not config.benivo_recruiter_sync_enabled():
         return None
 
-    recruiter, skip_reason = case_enrichment_service.resolve_primary_recruiter(candidate.get("primary_recruiter"))
+    recruiter, skip_reason = case_enrichment_service.resolve_candidate_recruiter(candidate)
 
     if recruiter is None:
         logger.warning(
@@ -694,7 +694,7 @@ def _build_enrichment_preview(candidate: Dict[str, Any]) -> Dict[str, Any]:
     Shown whether or not the features are enabled, with the flag state, so
     the payloads can be reviewed before enabling them.
     """
-    recruiter, recruiter_skip_reason = case_enrichment_service.resolve_primary_recruiter(candidate.get("primary_recruiter"))
+    recruiter, recruiter_skip_reason = case_enrichment_service.resolve_candidate_recruiter(candidate)
     recruiter_preview = None
 
     if recruiter is not None:

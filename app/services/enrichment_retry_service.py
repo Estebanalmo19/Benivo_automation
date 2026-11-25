@@ -42,7 +42,7 @@ STATUS_COMPLETED = "COMPLETED"
 
 
 def _recruiter_ready(candidate: Dict[str, Any]) -> bool:
-    recruiter, _ = case_enrichment_service.resolve_primary_recruiter(candidate.get("primary_recruiter"))
+    recruiter, _ = case_enrichment_service.resolve_candidate_recruiter(candidate)
     return recruiter is not None
 
 

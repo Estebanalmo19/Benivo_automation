@@ -12,14 +12,17 @@ Recruiter -- PATCH /clients/v1/Case, data.contactRolesByType.Recruiter.
   contactRoles is a replace-set (would clear every other role on the
   case) and must never be sent from here.
 
-  Source: Jobvite application.job.primaryRecruiter (firstName, lastName,
-  email). Confirmed against real data 2026-11-24 (read-only): Jobvite has
-  NO "email" key on primaryRecruiter at all (0 of 393,942 applications) --
-  the keys are firstName/lastName/userId/userName, and userName holds the
-  recruiter's login email (100% email-shaped in the Mobility scope). So
-  "email" is read first if Jobvite ever adds it, otherwise userName, and
-  only an email-shaped value is ever sent. Phone and job title are never
-  sent.
+  Source: the recruiter ASSIGNED TO THE CANDIDATE, not the requisition's
+  primary recruiter (UAT 2026-11-25, application pZeYGzwV: primaryRecruiter
+  was Rodel Tahir, the assigned recruiter Rashma Rani). Jobvite
+  application.customField[] entry with fieldCode "recruiter" holds the
+  assigned recruiter's login email; it is matched (trimmed, case-
+  insensitive) against userName in application.job.recruiters[], whose
+  firstName + lastName give the name. If the assigned recruiter is missing
+  or not found in job.recruiters, nothing is sent -- there is deliberately
+  NO fallback to job.primaryRecruiter (could be the wrong person) and the
+  Sourcer field is never used. Only an email-shaped value is ever sent.
+  Phone and job title are never sent.
 
 Recruitment Agency -- POST /v3/api/ClientForm, clientOptions fieldId
   (BENIVO_AGENCY_CLIENT_FORM_FIELD_ID, 251 in UAT), free text. Source:
@@ -47,30 +50,50 @@ def _clean_text(value: Any) -> Optional[str]:
     return cleaned or None
 
 
-def resolve_primary_recruiter(primary_recruiter: Any) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-    """
-    Jobvite primaryRecruiter object -> ({"name", "email"}, None) when every
-    required component is present, else (None, skip_reason). Never invents
-    a missing component.
-    """
-    if not isinstance(primary_recruiter, dict):
-        return None, "Jobvite primaryRecruiter is missing."
+def _normalize_email(value: Any) -> Optional[str]:
+    """Trimmed, lowercased email; None when absent or not email-shaped."""
+    cleaned = _clean_text(value)
+    return cleaned.lower() if cleaned and _EMAIL_PATTERN.match(cleaned) else None
 
-    first_name = _clean_text(primary_recruiter.get("firstName"))
-    last_name = _clean_text(primary_recruiter.get("lastName"))
-    raw_email = _clean_text(primary_recruiter.get("email")) or _clean_text(primary_recruiter.get("userName"))
-    email = raw_email.lower() if raw_email and _EMAIL_PATTERN.match(raw_email) else None
 
-    missing = [
-        name
-        for name, value in (("firstName", first_name), ("lastName", last_name), ("email", email))
-        if value is None
-    ]
+def resolve_assigned_recruiter(
+    assigned_recruiter_email: Any, job_recruiters: Any
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """
+    Assigned recruiter email (application.customField fieldCode=recruiter)
+    + application.job.recruiters[] -> ({"name", "email"}, None) when the
+    email matches exactly one recruiter whose first and last name are both
+    present, else (None, skip_reason). Never invents a missing component and
+    never falls back to job.primaryRecruiter.
+    """
+    email = _normalize_email(assigned_recruiter_email)
+
+    if email is None:
+        return None, "Jobvite assigned recruiter (customField 'recruiter') is missing or not an email."
+
+    entries = job_recruiters if isinstance(job_recruiters, list) else []
+    matches = [r for r in entries if isinstance(r, dict) and _normalize_email(r.get("userName")) == email]
+
+    if not matches:
+        return None, "Jobvite assigned recruiter not found in application.job.recruiters."
+
+    names = {(_clean_text(r.get("firstName")), _clean_text(r.get("lastName"))) for r in matches}
+
+    if len(names) != 1:
+        return None, "Jobvite assigned recruiter matches multiple application.job.recruiters entries with different names."
+
+    first_name, last_name = names.pop()
+    missing = [name for name, value in (("firstName", first_name), ("lastName", last_name)) if value is None]
 
     if missing:
-        return None, f"Jobvite primaryRecruiter missing/invalid: {', '.join(missing)}."
+        return None, f"Jobvite assigned recruiter missing: {', '.join(missing)}."
 
     return {"name": f"{first_name} {last_name}", "email": email}, None
+
+
+def resolve_candidate_recruiter(candidate: Dict[str, Any]) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """resolve_assigned_recruiter() over the fields candidate_repository.RECRUITER_SOURCE_FIELDS selects."""
+    return resolve_assigned_recruiter(candidate.get("assigned_recruiter_email"), candidate.get("job_recruiters"))
 
 
 def build_recruiter_case_payload(case_id: Any, recruiter: Dict[str, str]) -> Dict[str, Any]:
@@ -93,7 +116,7 @@ def verify_recruiter_read_back(case: Any, recruiter: Dict[str, str]) -> Optional
     """
     None when the case read back from Benivo holds exactly the Recruiter we
     sent, else a verification-mismatch error. Both sides are compared after
-    the same normalization resolve_primary_recruiter() applies (whitespace
+    the same normalization resolve_assigned_recruiter() applies (whitespace
     collapsed; email lowercased); otherwise exact, case-sensitive. A 204
     alone is never proof: UAT 2026-11-24 returned 204 for a name change
     Benivo did not apply.

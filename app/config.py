@@ -228,8 +228,8 @@ def hibob_reconciliation_write_application_eids() -> FrozenSet[str]:
 def benivo_recruiter_sync_enabled() -> bool:
     """
     Default False. When true, a successful create-user is followed by a
-    Case PATCH setting contactRolesByType.Recruiter from Jobvite's
-    primaryRecruiter -- see app/services/case_enrichment_service.py. Still
+    Case PATCH setting contactRolesByType.Recruiter from the candidate's
+    assigned Jobvite recruiter -- see app/services/case_enrichment_service.py. Still
     gated by BENIVO_DRY_RUN (dry run never calls Benivo).
     """
     return env_flag("BENIVO_RECRUITER_SYNC_ENABLED", default=False)
