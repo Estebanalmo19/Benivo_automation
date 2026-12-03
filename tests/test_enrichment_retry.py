@@ -17,16 +17,15 @@ from app.services import enrichment_retry_service as retry
 
 BENIVO_POST = "app.clients.benivo_client.requests.post"
 BENIVO_PATCH = "app.clients.benivo_client.requests.patch"
-CLIENT_FORM_URL = "https://hubapi.uat.benivo.com/v3/api/ClientForm"
 SINCE = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
 CASE_ID = 1013752
 RECRUITER = "UPDATE_CASE_RECRUITER"
-AGENCY = "UPDATE_CLIENT_FORM_AGENCY"
+AGENCY = "UPDATE_CASE_AGENCY"
 
 
-def _case_get_response(roles, status_code=200):
+def _case_get_response(roles, status_code=200, agency="Randstad Romania"):
     response = MagicMock(status_code=status_code, content=b"{}")
-    response.json.return_value = {"caseId": 1, "contactRoles": roles}
+    response.json.return_value = {"caseId": 1, "contactRoles": roles, "recruitmentAgency": agency}
     return response
 
 
@@ -35,7 +34,7 @@ MATCHING_RECRUITER_ROLE = {"type": "Recruiter", "name": "Mapping RecruiterTest",
 
 @pytest.fixture(autouse=True)
 def recruiter_read_back(monkeypatch):
-    """Default Case GET: read-back holds exactly the Recruiter these tests send. No test reaches the network."""
+    """Default Case GET: read-back holds exactly the Recruiter and Agency these tests send. No test reaches the network."""
     mock_get = MagicMock(return_value=_case_get_response([MATCHING_RECRUITER_ROLE]))
     monkeypatch.setattr("app.clients.benivo_client.requests.get", mock_get)
     monkeypatch.setattr(benivo_client, "CASE_URL", "https://externalapi.uat.benivo.com/clients/v1/Case")
@@ -88,7 +87,6 @@ def store(monkeypatch):
     monkeypatch.setattr(post_log_repository, "get_enrichment_retry_cohort", fake.cohort)
     monkeypatch.setattr(post_log_repository, "record_post_log_row", fake.record)
     monkeypatch.setattr(benivo_client, "get_access_token", lambda: "fake-token")
-    monkeypatch.setattr(benivo_client, "CLIENT_FORM_URL", CLIENT_FORM_URL)
     return fake
 
 
@@ -97,7 +95,6 @@ def clean_env(monkeypatch):
     for name in ("BENIVO_RECRUITER_SYNC_ENABLED", "BENIVO_AGENCY_SYNC_ENABLED", "BENIVO_ENRICHMENT_RETRY_SINCE",
                  "BENIVO_ENRICHMENT_MAX_ATTEMPTS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", "251")
 
 
 @pytest.fixture
@@ -155,17 +152,45 @@ def test_2_failed_agency_is_retried_on_a_later_run(store, agency_on):
     store.add_posted_case(agency_name="Randstad Romania")
     store.add("APP-1", AGENCY, "FAILED", run_id="run-1")
 
-    summary, mock_post, mock_patch, _ = _run("run-2", post=[_ok()])
+    summary, mock_post, mock_patch, _ = _run("run-2", patch_=[_ok(204)])
 
     assert summary["actions"][AGENCY]["succeeded"] == 1
-    mock_post.assert_called_once()
-    assert mock_post.call_args.args[0] == CLIENT_FORM_URL
-    assert mock_post.call_args.kwargs["json"] == {
-        "memberId": CASE_ID,
-        "clientOptions": [{"fieldId": 251, "optionId": None, "userInput": "Randstad Romania", "isClientForm": True}],
-    }
-    mock_patch.assert_not_called()
+    mock_patch.assert_called_once()
+    assert mock_patch.call_args.kwargs["json"] == {"findBy": {"caseId": CASE_ID}, "data": {"recruitmentAgency": "Randstad Romania"}}
+    mock_post.assert_not_called()
     assert [r["status"] for r in store.rows_for("APP-1", AGENCY)] == ["FAILED", "SUCCESS"]
+
+
+def test_agency_mismatched_read_back_is_failed_and_retried_later(store, agency_on, recruiter_read_back):
+    store.add_posted_case(agency_name="Randstad Romania")
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency=None)
+
+    first, _, _, _ = _run("run-2", patch_=[_ok(204)])  # 204, but Benivo did not store it
+
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE])
+    second, _, mock_patch, _ = _run("run-3", patch_=[_ok(204)])
+
+    assert first["actions"][AGENCY]["failed"] == 1
+    assert second["actions"][AGENCY]["succeeded"] == 1
+    mock_patch.assert_called_once()
+    assert [r["status"] for r in store.rows_for("APP-1", AGENCY)] == ["FAILED", "SUCCESS"]
+
+
+def test_recruiter_assigned_later_in_jobvite_is_sent_by_retry(store, recruiter_on):
+    # pZBeHzwz / pYoc8zwK: no assigned recruiter at posting time -> skipped
+    # with no audit row (no attempt consumed). Once the sync refreshes the
+    # Jobvite customField, the retry cohort sends it.
+    store.add_posted_case(assigned_recruiter_email=None)
+
+    first, _, first_patch, _ = _run("run-2")
+    store.candidates["APP-1"]["assigned_recruiter_email"] = "mapping.recruiter.test@example.com"
+    second, _, second_patch, _ = _run("run-3", patch_=[_ok(204)])
+
+    assert first["actions"][RECRUITER]["skipped_no_source"] == 1
+    first_patch.assert_not_called()
+    assert second["actions"][RECRUITER]["succeeded"] == 1
+    second_patch.assert_called_once()
+    assert [r["status"] for r in store.rows_for("APP-1", RECRUITER)] == ["SUCCESS"]
 
 
 def test_missing_enrichment_row_is_sent_and_a_failed_retry_stays_retryable(store, recruiter_on):
@@ -209,7 +234,7 @@ def test_4_successful_agency_is_never_repeated(store, agency_on):
 
 def test_retry_success_then_next_run_sends_nothing(store, recruiter_on, agency_on):
     store.add_posted_case(agency_name="Randstad Romania")
-    _run("run-2", post=[_ok()], patch_=[_ok()])
+    _run("run-2", patch_=[_ok(), _ok()])
 
     summary, mock_post, mock_patch, _ = _run("run-3")
 
@@ -231,12 +256,13 @@ def test_5_retry_never_calls_create_user_lookup_or_changes_candidate_status(stor
     monkeypatch.setattr(benivo_client, "create_user", create_user)
     monkeypatch.setattr(benivo_client, "find_user_by_email", lookup)
 
-    _, mock_post, _, mock_status = _run("run-2", post=[_ok()], patch_=[_ok()])
+    _, mock_post, mock_patch, mock_status = _run("run-2", patch_=[_ok(), _ok()])
 
     create_user.assert_not_called()
     lookup.assert_not_called()
     mock_status.assert_not_called()
-    assert [c.args[0] for c in mock_post.call_args_list] == [CLIENT_FORM_URL]  # the only POST
+    mock_post.assert_not_called()  # Recruiter and Agency are both Case PATCHes now
+    assert mock_patch.call_count == 2
     assert len(store.rows_for("APP-1", "CREATE_USER")) == 1
 
 

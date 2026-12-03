@@ -9,7 +9,7 @@ validate_uat_candidate() -- instead of the normal SQL-LIMIT bulk selection.
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import psycopg2
 
@@ -20,7 +20,7 @@ from app.models.domain import (
     ACTION_CREATE_USER,
     ACTION_UPDATE_CASE,
     ACTION_UPDATE_CASE_RECRUITER,
-    ACTION_UPDATE_CLIENT_FORM_AGENCY,
+    ACTION_UPDATE_CASE_AGENCY,
     MOBILITY_WORKFLOW_STATE,
     POST_LOG_STATUS_TO_CANDIDATE_STATUS,
 )
@@ -292,9 +292,9 @@ def build_benivo_payload(
     Benivo scheduled reporting for recruiting agencies): the Jobvite-side
     value is ready (candidate.get("agency_name"), populated only when
     application.sourceType='Agency' -- see synchronization_service.py),
-    but deliberately NOT sent here: its confirmed destination (2026-11 UAT)
-    is the Recruitment Agency ClientForm field, a separate post-create call
-    -- see case_enrichment_service.py and sync_agency(). Create User
+    but deliberately NOT sent here: its confirmed destination (Benivo,
+    2026-11-30) is the Case field recruitmentAgency, a separate post-create
+    Case PATCH -- see case_enrichment_service.py and sync_agency(). Create User
     carries no agency key under any name.
 
     phoneNumber / gender: CONFIRMED 2026-09-11+ via official Benivo API
@@ -459,22 +459,28 @@ def sync_recruiter(access_token: str, candidate: Dict[str, Any], case_id: Any) -
         ACTION_UPDATE_CASE_RECRUITER,
         case_id,
         payload,
-        lambda body: _patch_and_verify_recruiter(access_token, body, recruiter, case_id),
+        lambda body: _patch_and_verify(
+            access_token,
+            body,
+            case_id,
+            "Recruiter",
+            lambda case: case_enrichment_service.verify_recruiter_read_back(case, recruiter),
+        ),
     )
 
 
-def _patch_and_verify_recruiter(
-    access_token: str, payload: Dict[str, Any], recruiter: Dict[str, str], case_id: Any
+def _patch_and_verify(
+    access_token: str, payload: Dict[str, Any], case_id: Any, label: str, verify: Callable[[Any], Optional[str]]
 ) -> Dict[str, Any]:
     """
-    Recruiter PATCH, then a read-back GET of the same case. success=True
-    ONLY when the PATCH succeeded AND the read-back holds exactly the
-    Recruiter sent (case_enrichment_service.verify_recruiter_read_back()) --
-    UAT showed Benivo can return 204 without applying the change. A failed
-    PATCH skips the read-back; a failed read-back or a mismatch is a failure
-    with its own error. status_code stays the PATCH's HTTP status;
-    raw_response records both the PATCH body and the verification outcome.
-    Exceptions propagate to _enrichment_result(), which records FAILED.
+    Enrichment Case PATCH, then a read-back GET of the same case. success=True
+    ONLY when the PATCH succeeded AND verify(read-back case) returns None --
+    UAT showed Benivo can return 204 without applying the change (and it
+    ignores unknown property names with a 204). A failed PATCH skips the
+    read-back; a failed read-back or a mismatch is a failure with its own
+    error. status_code stays the PATCH's HTTP status; raw_response records
+    both the PATCH body and the verification outcome. Exceptions propagate
+    to _enrichment_result(), which records FAILED.
     """
     patch_result = benivo_client.update_case(access_token, payload)
 
@@ -484,9 +490,9 @@ def _patch_and_verify_recruiter(
     read_back = benivo_client.get_case(access_token, case_id)
 
     if not read_back["success"]:
-        error = f"Recruiter PATCH returned HTTP {patch_result['status_code']} but read-back failed: {read_back['error']}"
+        error = f"{label} PATCH returned HTTP {patch_result['status_code']} but read-back failed: {read_back['error']}"
     else:
-        error = case_enrichment_service.verify_recruiter_read_back(read_back["case"], recruiter)
+        error = verify(read_back["case"])
 
     return {
         "success": error is None,
@@ -503,7 +509,11 @@ def _patch_and_verify_recruiter(
 
 
 def sync_agency(access_token: str, candidate: Dict[str, Any], case_id: Any) -> Optional[Dict[str, Any]]:
-    """Recruitment Agency ClientForm field. None when disabled or agency_name is empty (the normal, non-agency case)."""
+    """
+    Recruitment Agency (Case PATCH data.recruitmentAgency + read-back, see
+    case_enrichment_service.py). None when disabled or agency_name is empty
+    (the normal, non-agency case) -- nothing is sent then.
+    """
     if not config.benivo_agency_sync_enabled():
         return None
 
@@ -512,11 +522,18 @@ def sync_agency(access_token: str, candidate: Dict[str, Any], case_id: Any) -> O
     if agency_name is None:
         return None
 
-    payload = case_enrichment_service.build_agency_client_form_payload(
-        case_id, config.benivo_agency_client_form_field_id(), agency_name
-    )
+    payload = case_enrichment_service.build_agency_case_payload(case_id, agency_name)
     return _enrichment_result(
-        ACTION_UPDATE_CLIENT_FORM_AGENCY, case_id, payload, lambda body: benivo_client.update_client_form(access_token, body)
+        ACTION_UPDATE_CASE_AGENCY,
+        case_id,
+        payload,
+        lambda body: _patch_and_verify(
+            access_token,
+            body,
+            case_id,
+            "Recruitment Agency",
+            lambda case: case_enrichment_service.verify_agency_read_back(case, agency_name),
+        ),
     )
 
 
@@ -689,7 +706,7 @@ def _candidate_status_from_post_log_status(post_log_status: str) -> str:
 
 def _build_enrichment_preview(candidate: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Dry-run view of the Recruiter/Agency enrichment payloads (caseId/memberId
+    Dry-run view of the Recruiter/Agency enrichment payloads (caseId
     unknown until create-user succeeds, so None). Recruiter email masked.
     Shown whether or not the features are enabled, with the flag state, so
     the payloads can be reviewed before enabling them.
@@ -704,7 +721,7 @@ def _build_enrichment_preview(candidate: Dict[str, Any]) -> Dict[str, Any]:
 
     agency_name = case_enrichment_service.resolve_agency_name(candidate.get("agency_name"))
     agency_preview = (
-        case_enrichment_service.build_agency_client_form_payload(None, config.benivo_agency_client_form_field_id(), agency_name)
+        case_enrichment_service.build_agency_case_payload(None, agency_name)
         if agency_name is not None
         else None
     )
@@ -896,7 +913,7 @@ def build_enrichment_post_log_insert(run_id: str, candidate: Dict[str, Any], upd
     """
     Pure: one post-create enrichment attempt (an "enrichment_updates" entry
     from post_single_candidate()) -> a benivo.post_log row whose action is
-    the update's own (UPDATE_CASE_RECRUITER / UPDATE_CLIENT_FORM_AGENCY).
+    the update's own (UPDATE_CASE_RECRUITER / UPDATE_CASE_AGENCY).
     Same column mapping as build_case_update_post_log_insert(). The stored
     request_payload/response_payload/case id make a FAILED row retryable
     later; the terminal-status unique index prevents a second SUCCESS.

@@ -22,8 +22,6 @@ REFDATA_URL = config.BENIVO_REFDATA_URL
 CREATE_USER_URL = config.BENIVO_CREATE_USER_URL
 USER_ASSIGNMENT_URL = config.BENIVO_USER_LOOKUP_URL
 CASE_URL = config.BENIVO_CASE_URL
-# Optional (only needed when BENIVO_AGENCY_SYNC_ENABLED=true).
-CLIENT_FORM_URL = config.BENIVO_CLIENT_FORM_URL
 
 REQUEST_TIMEOUT_SECONDS = 30
 
@@ -244,56 +242,13 @@ def update_case(access_token: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def update_client_form(access_token: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    POST /v3/api/ClientForm (BENIVO_CLIENT_FORM_URL). Sends payload as-is --
-    see case_enrichment_service.build_agency_client_form_payload() for the
-    exact shape and why it carries no benivoFields. Same success rule as
-    update_case(): any 2xx without hasError=true.
-
-    The contract was observed from the Benivo UI's own request (2026-11
-    UAT), not from API documentation: whether it accepts this integration's
-    client-credentials token, and whether omitted clientOptions/benivoFields
-    are preserved, must be verified in UAT before enabling
-    BENIVO_AGENCY_SYNC_ENABLED. A non-JSON or non-object body is reported,
-    never raised.
-    """
-    if not CLIENT_FORM_URL:
-        return {"success": False, "status_code": None, "raw_response": None, "error": "BENIVO_CLIENT_FORM_URL is not configured."}
-
-    response = requests.post(
-        CLIENT_FORM_URL,
-        headers=_get_headers(access_token),
-        json=payload,
-        timeout=REQUEST_TIMEOUT_SECONDS,
-    )
-
-    status_code = response.status_code
-    result: Dict[str, Any] = {"success": False, "status_code": status_code, "raw_response": None, "error": None}
-
-    try:
-        body = response.json() if response.content else {}
-    except ValueError:
-        result["error"] = f"HTTP {status_code}: response body is not valid JSON."
-        return result
-
-    result["raw_response"] = body
-    has_error = isinstance(body, dict) and body.get("hasError") is True
-
-    if not (200 <= status_code < 300) or has_error:
-        result["error"] = json.dumps(body, ensure_ascii=False)[:2000]
-        return result
-
-    result["success"] = True
-    return result
-
-
 def get_case(access_token: str, case_id: Any) -> Dict[str, Any]:
     """
     Read-only GET {BENIVO_CASE_URL}/{caseId} (confirmed in UAT 2026-11-24:
     returns the case object, including contactRoles[{type, name, email}]).
-    Used to verify a Recruiter PATCH actually took effect -- UAT showed a
-    204 PATCH that left the Recruiter unchanged. Accepts the case either
+    Used to verify an enrichment PATCH (Recruiter, Recruitment Agency) or a
+    HiBob Employee ID PATCH actually took effect -- UAT showed a 204 PATCH
+    that left the Recruiter unchanged. Accepts the case either
     wrapped in "data" or bare. Never raises for HTTP/JSON problems; error
     carries the status and Benivo's description only, never the token.
     """

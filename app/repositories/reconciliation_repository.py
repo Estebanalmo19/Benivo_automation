@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List
 
 from app.clients.database_client import db_cursor
-from app.models.domain import ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, POSTED, SUCCESS
+from app.models.domain import ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, ACTION_UPDATE_BOB_EMPLOYEE_ID, POSTED, SUCCESS
 
 # Prospective cohort only: a case participates iff OUR automation created it
 # (CREATE_USER/SUCCESS -- never ALREADY_EXISTS, a case we didn't create) at
@@ -53,6 +53,8 @@ def get_reconciliation_cohort(go_live_at: datetime) -> List[Dict[str, Any]]:
 # at insert); id breaks a theoretical tie deterministically. Only SUCCESS
 # rows: FAILED attempts never reached Benivo as far as we know and must
 # never advance the state. UPDATE_CASE is excluded: it never carries dates.
+# UPDATE_BOB_EMPLOYEE_ID rows ride along (one batched query) so the service
+# knows which Employee ID was already sent; the date replay ignores them.
 DATE_HISTORY_SQL = """
     SELECT application_eid,
            action,
@@ -69,7 +71,7 @@ DATE_HISTORY_SQL = """
 
 
 def get_successful_date_history(application_eids: Iterable[str]) -> Dict[str, List[Dict[str, Any]]]:
-    """application_eid -> its successful CREATE_USER / UPDATE_BOB_DATES rows, oldest first. One batched query."""
+    """application_eid -> its successful CREATE_USER / UPDATE_BOB_DATES / UPDATE_BOB_EMPLOYEE_ID rows, oldest first. One batched query."""
     eids = sorted({eid for eid in application_eids if eid})
 
     if not eids:
@@ -78,7 +80,7 @@ def get_successful_date_history(application_eids: Iterable[str]) -> Dict[str, Li
     with db_cursor() as cur:
         cur.execute(
             DATE_HISTORY_SQL,
-            {"application_eids": eids, "actions": [ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES], "status": SUCCESS},
+            {"application_eids": eids, "actions": [ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, ACTION_UPDATE_BOB_EMPLOYEE_ID], "status": SUCCESS},
         )
         rows = [dict(row) for row in cur.fetchall()]
 

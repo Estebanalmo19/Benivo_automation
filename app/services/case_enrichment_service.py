@@ -24,8 +24,16 @@ Recruiter -- PATCH /clients/v1/Case, data.contactRolesByType.Recruiter.
   Sourcer field is never used. Only an email-shaped value is ever sent.
   Phone and job title are never sent.
 
-Recruitment Agency -- POST /v3/api/ClientForm, clientOptions fieldId
-  (BENIVO_AGENCY_CLIENT_FORM_FIELD_ID, 251 in UAT), free text. Source:
+Recruitment Agency -- PATCH /clients/v1/Case, data.recruitmentAgency (free
+  text). Enabled in UAT by Benivo 2026-11-30 (Andrew named the field key
+  "recruitment_agency"; the Clients API Swagger documents it as camelCase
+  recruitmentAgency directly under data, and GET /clients/v1/Case/{id}
+  returns it). Benivo ignores unknown property names with a 204, so the
+  value is always verified by read-back before SUCCESS is recorded.
+  data.recruiterName (the agency CONTACT) is a different field and is never
+  sent -- the internal Jobvite Recruiter goes through contactRolesByType.
+  Replaces the earlier POST /v3/api/ClientForm (fieldId 251) attempt, which
+  Benivo rejected with 403 for this integration's credentials. Source:
   candidates.agency_name, already derived by synchronization_service.py
   (application.source only when sourceType='Agency', else NULL) -- reused
   here, never re-parsed.
@@ -150,28 +158,28 @@ def resolve_agency_name(agency_name: Any) -> Optional[str]:
     return agency_name
 
 
-def build_agency_client_form_payload(member_id: Any, field_id: Optional[int], agency_name: str) -> Dict[str, Any]:
+def build_agency_case_payload(case_id: Any, agency_name: str) -> Dict[str, Any]:
     """
-    POST /v3/api/ClientForm body: memberId (= caseId/assignmentId, confirmed
-    in UAT for case 1013752) and exactly ONE clientOptions entry.
+    PATCH /clients/v1/Case body: the same findBy/data envelope as the
+    Recruiter PATCH, carrying ONLY recruitmentAgency (a partial update --
+    every omitted Case field is left untouched by Benivo).
+    """
+    return {"findBy": {"caseId": case_id}, "data": {"recruitmentAgency": agency_name}}
 
-    Deliberately NO "benivoFields": the UI request carried employee_id/
-    job_level/host_job_title with the values the form currently held (empty
-    for that test case); replaying empty/default values would risk clearing
-    real data on other cases. No other clientOptions entry is sent for the
-    same reason. No ClientForm read endpoint is confirmed, so values cannot
-    be read-and-replayed either -- whether the endpoint preserves omitted
-    fields must be verified in UAT before BENIVO_AGENCY_SYNC_ENABLED is
-    turned on.
+
+def verify_agency_read_back(case: Any, agency_name: str) -> Optional[str]:
     """
-    return {
-        "memberId": member_id,
-        "clientOptions": [
-            {
-                "fieldId": field_id,
-                "optionId": None,
-                "userInput": agency_name,
-                "isClientForm": True,
-            }
-        ],
-    }
+    None when the case read back from Benivo holds the Recruitment Agency we
+    sent (both sides whitespace-collapsed, otherwise exact and
+    case-sensitive), else a verification-mismatch error. A 204 alone is
+    never proof: Benivo answers 204 for a property name it ignores.
+    """
+    actual = _clean_text(case.get("recruitmentAgency")) if isinstance(case, dict) else None
+
+    if actual is None:
+        return "Recruitment Agency verification mismatch: recruitmentAgency is empty on read-back."
+
+    if actual != _clean_text(agency_name):
+        return "Recruitment Agency verification mismatch: read-back value differs from the value sent."
+
+    return None

@@ -19,6 +19,12 @@ Columns confirmed 2026-10-20 against the HiBob field catalogue and real data
                              Mihai's "Last Working Day", type date), ISO
                              'YYYY-MM-DD' text; distinct from
                              internal.terminationDate.
+  raw_work_employeeidincompany work.employeeIdInCompany ("Employee ID") --
+                             the company's own Employee ID (e.g. '57549'),
+                             what Benivo holds as Case employeeId. Text,
+                             sent as-is (leading zeros preserved). Distinct
+                             from hibob_root_id, HiBob's internal 19-digit
+                             profile id, which is never sent to Benivo.
 
 Freshness: the ETL upserts every profile HiBob returns (updated_at = run
 time) but never deletes profiles HiBob stopped returning. in_latest_extract
@@ -45,6 +51,7 @@ PROFILES_BY_EMAIL_SQL = """
            e.hibob_root_id,
            e.raw_work_startdate,
            e.raw_employee_lastdayofwork,
+           e.raw_work_employeeidincompany,
            (e.updated_at >= le.started_at) AS in_latest_extract
     FROM hibob_etl.employees e
     CROSS JOIN latest_extract le
@@ -55,6 +62,7 @@ PROFILES_BY_EMAIL_SQL = """
            e.hibob_root_id,
            e.raw_work_startdate,
            e.raw_employee_lastdayofwork,
+           e.raw_work_employeeidincompany,
            (e.updated_at >= le.started_at) AS in_latest_extract
     FROM hibob_etl.employees e
     CROSS JOIN latest_extract le

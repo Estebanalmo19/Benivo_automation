@@ -1,4 +1,4 @@
-"""HiBob -> Benivo Start/End Date reconciliation, with gated and audited Case date writes.
+"""HiBob -> Benivo Start/End Date and Employee ID reconciliation, with gated and audited Case writes.
 
 Bob is the desired source of the Benivo Case dates:
   raw_work_startdate          -> startDateOfAssignment
@@ -78,6 +78,30 @@ accepted the PATCH but the SUCCESS audit row cannot be written, the case is
 AUDIT_FAILED and logged loudly: the state does not advance, so the next run
 re-sends the same idempotent PATCH -- never a falsely advanced state.
 
+Employee ID (evaluate_employee_id() / _sync_employee_id()), independent of
+the dates -- an unchanged Start/End Date never prevents it, and it never
+changes the date comparison, PATCH or replay:
+  raw_work_employeeidincompany -> Case data.employeeId (Clients API Swagger;
+  GET returns it, and it reads back equal to the employee-level
+  externalEmployeeId on every UAT case checked 2026-12-03). The HiBob
+  internal profile id (hibob_root_id) is never sent. Text, outer whitespace
+  trimmed, otherwise exact (leading zeros kept).
+  Evaluated only once a single HiBob record is selected (same identity and
+  ambiguity protections as the dates). Then:
+    HiBob value missing                        -> MISSING_IN_BOB (nothing sent; never null)
+    UPDATE_BOB_EMPLOYEE_ID/SUCCESS, same value -> ALREADY_SENT (no Benivo call)
+    ... with a different value                 -> CONFLICT (reported, not overwritten)
+    otherwise                                  -> UPDATE_REQUIRED
+  With every write gate open (the same 5 gates and allowlist), an
+  UPDATE_REQUIRED case is read with GET /clients/v1/Case/{id} first:
+    Benivo already holds the value             -> ALREADY_IN_BENIVO (no PATCH)
+    Benivo holds a different non-empty value   -> CONFLICT (no PATCH, warning)
+    Benivo empty                               -> PATCH {employeeId} only, then a
+       GET read-back; SUCCESS only when the read-back equals the value sent.
+  Each real PATCH is audited as one post_log row, action
+  UPDATE_BOB_EMPLOYEE_ID (SUCCESS / FAILED). A read failure before the PATCH
+  writes no audit row (nothing was sent) and is reported as FAILED.
+
 Every case is isolated: an exception while evaluating or writing one case
 becomes that case's UNEXPECTED_ERROR / FAILED and the loop continues.
 Step-level failures (config, cohort or history query, HiBob source) raise
@@ -96,7 +120,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from app import config
 from app.clients import benivo_client
 from app.models import bob_reconciliation as rc
-from app.models.domain import ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, FAILED, SUCCESS
+from app.models.domain import ACTION_CREATE_USER, ACTION_UPDATE_BOB_DATES, ACTION_UPDATE_BOB_EMPLOYEE_ID, FAILED, SUCCESS
 from app.repositories import hibob_repository, post_log_repository, reconciliation_repository
 from app.repositories.hibob_repository import normalize_email
 from app.utils.helpers import mask_email
@@ -429,6 +453,79 @@ def build_bob_dates_patch_payload(case_id: Any, start_date: Optional[date], end_
     return {"findBy": {"caseId": target}, "data": data}
 
 
+# --- Employee ID (independent of the dates) ----------------------------------------------------
+
+_EMPLOYEE_ID_FIELD = "employeeId"
+
+
+def normalize_employee_id(value: Any) -> Optional[str]:
+    """Employee ID as text: outer whitespace trimmed, otherwise exact (leading zeros kept). None when absent, blank or not text."""
+    if not isinstance(value, str):
+        return None
+
+    return value.strip() or None
+
+
+def last_sent_employee_id(history: List[Dict[str, Any]]) -> Optional[str]:
+    """The Employee ID carried by this case's latest UPDATE_BOB_EMPLOYEE_ID/SUCCESS row, else None."""
+    rows = sorted(
+        (row for row in history if row.get("status") == SUCCESS and row.get("action") == ACTION_UPDATE_BOB_EMPLOYEE_ID),
+        key=_replay_sort_key,
+    )
+    sent = None
+
+    for row in rows:
+        data = (row.get("request_payload") or {}).get("data") or {}
+        sent = normalize_employee_id(data.get(_EMPLOYEE_ID_FIELD)) or sent
+
+    return sent
+
+
+def evaluate_employee_id(result: rc.BobReconciliationResult, selection: BobSelection, history: List[Dict[str, Any]]) -> None:
+    """
+    Pure: sets bob_employee_id / employee_id_result (and the provisional
+    employee_id_write_status for outcomes that never write) from the SELECTED
+    HiBob record and our own audit history. UPDATE_REQUIRED leaves the write
+    status to the caller's gates. See the module docstring.
+    """
+    bob_value = normalize_employee_id(selection.row.get("raw_work_employeeidincompany"))
+    result.bob_employee_id = bob_value
+
+    if bob_value is None:
+        result.employee_id_result = rc.EMPLOYEE_ID_MISSING_IN_BOB
+        result.employee_id_write_status = rc.WRITE_NOT_REQUIRED
+        return
+
+    sent = last_sent_employee_id(history)
+
+    if sent == bob_value:
+        result.employee_id_result = rc.EMPLOYEE_ID_ALREADY_SENT
+        result.employee_id_write_status = rc.WRITE_NOT_REQUIRED
+        result.benivo_employee_id = sent
+    elif sent is not None:
+        result.employee_id_result = rc.EMPLOYEE_ID_CONFLICT
+        result.employee_id_write_status = rc.WRITE_BLOCKED
+        result.benivo_employee_id = sent
+        result.employee_id_error = "HiBob Employee ID differs from the one already sent to Benivo; not overwritten."
+    else:
+        result.employee_id_result = rc.EMPLOYEE_ID_UPDATE_REQUIRED
+
+
+def build_employee_id_patch_payload(case_id: Any, employee_id: Any) -> Dict[str, Any]:
+    """PATCH /clients/v1/Case body carrying ONLY data.employeeId. Never null/empty: raises instead."""
+    target = _as_int(case_id)
+
+    if target is None:
+        raise ValueError(f"Invalid Benivo caseId: {case_id!r}")
+
+    value = normalize_employee_id(employee_id)
+
+    if value is None:
+        raise ValueError("An Employee ID PATCH needs a non-empty Employee ID.")
+
+    return {"findBy": {"caseId": target}, "data": {_EMPLOYEE_ID_FIELD: value}}
+
+
 # --- Per-case evaluation ---------------------------------------------------------------------
 
 def _new_result(case: Dict[str, Any], checked_at: datetime) -> rc.BobReconciliationResult:
@@ -534,14 +631,17 @@ def evaluate_case(
     history_by_eid: Dict[str, List[Dict[str, Any]]],
     checked_at: datetime,
 ) -> Tuple[rc.BobReconciliationResult, Optional[Dict[str, Any]]]:
-    """(result, PATCH payload or None). No I/O."""
+    """(result, date PATCH payload or None). No I/O. The Employee ID outcome is set on result (evaluate_employee_id())."""
     result, selection = evaluate_bob_side(case, profiles_by_email, checked_at)
 
     if selection is None:
         result.write_status = rc.WRITE_BLOCKED
+        result.employee_id_write_status = rc.WRITE_BLOCKED
         return result, None
 
-    state = reconstruct_last_sent_state(history_by_eid.get(case.get("application_eid")) or [])
+    history = history_by_eid.get(case.get("application_eid")) or []
+    evaluate_employee_id(result, selection, history)
+    state = reconstruct_last_sent_state(history)
     return result, evaluate_against_last_sent(result, selection, state)
 
 
@@ -578,11 +678,11 @@ def _describe_allowlist(allowlist: FrozenSet[str]) -> str:
 
 
 def build_bob_dates_post_log_insert(
-    run_id: str, case: Dict[str, Any], payload: Dict[str, Any], response: Dict[str, Any]
+    run_id: str, case: Dict[str, Any], payload: Dict[str, Any], response: Dict[str, Any], action: str = ACTION_UPDATE_BOB_DATES
 ) -> Dict[str, Any]:
     """
-    Pure: one append-only benivo.post_log row (action UPDATE_BOB_DATES) for
-    one real PATCH attempt, in the same column shape as posting_service's
+    Pure: one append-only benivo.post_log row (action UPDATE_BOB_DATES, or
+    UPDATE_BOB_EMPLOYEE_ID for the Employee ID PATCH) for one real PATCH attempt, in the same column shape as posting_service's
     CREATE_USER/UPDATE_CASE rows. request_payload is the exact body sent --
     the last-known-sent replay reads it back. status is SUCCESS only for a
     Benivo 2xx without hasError (benivo_client.update_case()).
@@ -592,7 +692,7 @@ def build_bob_dates_post_log_insert(
         "application_eid": case["application_eid"],
         "candidate_eid": case.get("candidate_eid"),
         "email": case.get("email"),
-        "action": ACTION_UPDATE_BOB_DATES,
+        "action": action,
         "status": SUCCESS if response.get("success") else FAILED,
         "is_vip": None,
         "policy_name": None,
@@ -658,8 +758,114 @@ def _patch_and_audit(access_token: str, run_id: str, result: rc.BobReconciliatio
         )
 
 
-def _execute_writes(pending: List[Tuple[rc.BobReconciliationResult, Dict[str, Any], Dict[str, Any]]], run_id: str) -> None:
-    """One token for the whole step, fetched only when a write is actually due. Each case is isolated."""
+def _employee_id_failure(result: rc.BobReconciliationResult, error: str) -> None:
+    result.employee_id_write_status = rc.WRITE_FAILED
+    result.employee_id_error = error
+    logger.error(
+        "HiBob Employee ID reconciliation FAILED for application_eid=%s (caseId=%s): %s",
+        result.application_eid, result.benivo_assignment_id, error,
+    )
+
+
+def _sync_employee_id(access_token: str, run_id: str, result: rc.BobReconciliationResult, case: Dict[str, Any]) -> None:
+    """
+    One UPDATE_REQUIRED case with every gate open: GET, then (only when
+    Benivo's employeeId is empty) PATCH + GET read-back + one audit row.
+    Never raises for Benivo/audit failures. See the module docstring.
+    """
+    read = benivo_client.get_case(access_token, result.benivo_assignment_id)
+
+    if not read["success"]:
+        _employee_id_failure(result, f"Benivo case read failed before the Employee ID write; nothing sent: {read['error']}")
+        return
+
+    current = normalize_employee_id((read["case"] or {}).get(_EMPLOYEE_ID_FIELD))
+    result.benivo_employee_id = current
+
+    if current == result.bob_employee_id:
+        result.employee_id_result = rc.EMPLOYEE_ID_ALREADY_IN_BENIVO
+        result.employee_id_write_status = rc.WRITE_NOT_REQUIRED
+        return
+
+    if current is not None:
+        result.employee_id_result = rc.EMPLOYEE_ID_CONFLICT
+        result.employee_id_write_status = rc.WRITE_BLOCKED
+        result.employee_id_error = "Benivo already holds a different Employee ID; not overwritten."
+        logger.warning(
+            "HiBob Employee ID CONFLICT for application_eid=%s (caseId=%s): Benivo holds a different non-empty "
+            "Employee ID; not overwritten.",
+            result.application_eid, result.benivo_assignment_id,
+        )
+        return
+
+    payload = build_employee_id_patch_payload(result.benivo_assignment_id, result.bob_employee_id)
+    result.employee_id_write_attempted = True
+
+    try:
+        response = benivo_client.update_case(access_token, payload)
+    except Exception as exc:  # outcome unknown -> FAILED, never SUCCESS
+        response = {"success": False, "status_code": None, "raw_response": None, "error": _short_error(exc)}
+
+    if response.get("success"):
+        # A 204 is not proof: Benivo ignores unknown properties with a 204.
+        verify = benivo_client.get_case(access_token, result.benivo_assignment_id)
+        error = None
+
+        if not verify["success"]:
+            error = f"Employee ID PATCH returned HTTP {response.get('status_code')} but read-back failed: {verify['error']}"
+        elif normalize_employee_id((verify["case"] or {}).get(_EMPLOYEE_ID_FIELD)) != result.bob_employee_id:
+            error = "Employee ID verification mismatch: read-back value differs from the value sent."
+
+        response = {
+            "success": error is None,
+            "status_code": response.get("status_code"),
+            "raw_response": {
+                "patch_response": response.get("raw_response"),
+                "verification": {"read_back_http_status": verify["status_code"], "verified": error is None},
+            },
+            "error": error,
+        }
+
+    succeeded = bool(response.get("success"))
+    result.employee_id_http_status_code = response.get("status_code")
+
+    try:
+        post_log_repository.record_post_log_row(
+            build_bob_dates_post_log_insert(run_id, case, payload, response, action=ACTION_UPDATE_BOB_EMPLOYEE_ID)
+        )
+    except Exception as exc:
+        if succeeded:
+            logger.critical(
+                "HiBob Employee ID: Benivo holds the verified Employee ID for application_eid=%s (caseId=%s) but the "
+                "UPDATE_BOB_EMPLOYEE_ID/SUCCESS audit row could NOT be written (%s). The next run reads it back as "
+                "ALREADY_IN_BENIVO.",
+                result.application_eid, result.benivo_assignment_id, type(exc).__name__,
+            )
+            result.employee_id_write_status = rc.WRITE_AUDIT_FAILED
+            result.employee_id_error = f"PATCH verified; audit insert failed ({_short_error(exc)})."
+        else:
+            _employee_id_failure(result, f"{response.get('error')}; audit insert failed ({_short_error(exc)}).")
+        return
+
+    if succeeded:
+        result.employee_id_write_status = rc.WRITE_SUCCESS
+        result.benivo_employee_id = result.bob_employee_id
+        logger.info(
+            "HiBob Employee ID: Case PATCH SUCCESS (verified) for application_eid=%s (caseId=%s, http_status_code=%s).",
+            result.application_eid, result.benivo_assignment_id, result.employee_id_http_status_code,
+        )
+    else:
+        _employee_id_failure(result, response.get("error") or "Benivo Case PATCH failed.")
+
+
+def _execute_writes(
+    pending: List[Tuple[rc.BobReconciliationResult, Dict[str, Any], Dict[str, Any]]],
+    run_id: str,
+    pending_employee_ids: Optional[List[Tuple[rc.BobReconciliationResult, Dict[str, Any]]]] = None,
+) -> None:
+    """One token for the whole step, fetched only when a write is actually due. Each case (and each write kind) is isolated."""
+    pending_employee_ids = pending_employee_ids or []
+
     try:
         access_token = benivo_client.get_access_token()
     except Exception as exc:
@@ -667,6 +873,9 @@ def _execute_writes(pending: List[Tuple[rc.BobReconciliationResult, Dict[str, An
         for result, _case, _payload in pending:
             result.write_status = rc.WRITE_FAILED
             result.write_error = f"Benivo token request failed ({type(exc).__name__}); no PATCH sent."
+        for result, _case in pending_employee_ids:
+            result.employee_id_write_status = rc.WRITE_FAILED
+            result.employee_id_error = f"Benivo token request failed ({type(exc).__name__}); no PATCH sent."
         return
 
     for result, case, payload in pending:
@@ -676,6 +885,14 @@ def _execute_writes(pending: List[Tuple[rc.BobReconciliationResult, Dict[str, An
             logger.exception("HiBob date reconciliation: unexpected write error for application_eid=%s.", result.application_eid)
             result.write_status = rc.WRITE_FAILED
             result.write_error = _short_error(exc)
+
+    for result, case in pending_employee_ids:
+        try:
+            _sync_employee_id(access_token, run_id, result, case)
+        except Exception as exc:  # defensive: one case can never stop the next
+            logger.exception("HiBob Employee ID: unexpected write error for application_eid=%s.", result.application_eid)
+            result.employee_id_write_status = rc.WRITE_FAILED
+            result.employee_id_error = _short_error(exc)
 
 
 # --- Step orchestration ------------------------------------------------------------------------
@@ -732,6 +949,7 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
 
     results: List[rc.BobReconciliationResult] = []
     pending: List[Tuple[rc.BobReconciliationResult, Dict[str, Any], Dict[str, Any]]] = []
+    pending_employee_ids: List[Tuple[rc.BobReconciliationResult, Dict[str, Any]]] = []
 
     for case in cohort:
         try:
@@ -742,9 +960,19 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
             result.result = rc.UNEXPECTED_ERROR
             result.error_reason = _short_error(exc)
             result.write_status = rc.WRITE_BLOCKED
+            result.employee_id_write_status = rc.WRITE_BLOCKED
             payload = None
 
         results.append(result)
+
+        # Employee ID: same gates, decided independently of the date outcome.
+        if result.employee_id_result == rc.EMPLOYEE_ID_UPDATE_REQUIRED:
+            if write_mode != rc.WRITE_MODE_ENABLED:
+                result.employee_id_write_status = _WRITE_STATUS_FOR_CLOSED_MODE[write_mode]
+            elif not is_write_authorized(result.application_eid, allowlist):
+                result.employee_id_write_status = rc.WRITE_NOT_ALLOWLISTED
+            else:
+                pending_employee_ids.append((result, case))
 
         if payload is None:
             continue
@@ -756,13 +984,18 @@ def reconcile_bob_dates(run_id: str) -> rc.BobReconciliationRun:
         else:
             pending.append((result, case, payload))
 
-    if pending:
-        _execute_writes(pending, run_id)
+    if pending or pending_employee_ids:
+        _execute_writes(pending, run_id, pending_employee_ids)
 
     logger.info(
         "HiBob date reconciliation results: %s; write status: %s",
         dict(sorted(Counter(r.result for r in results).items())),
         dict(sorted(Counter(r.write_status for r in results).items())),
+    )
+    logger.info(
+        "HiBob Employee ID results: %s; write status: %s",
+        dict(sorted(Counter(r.employee_id_result for r in results).items())),
+        dict(sorted(Counter(str(r.employee_id_write_status) for r in results).items())),
     )
     return rc.BobReconciliationRun(status=rc.STEP_COMPLETED, results=results, **run_info)
 
@@ -771,6 +1004,8 @@ def summarize_run(run: rc.BobReconciliationRun) -> Dict[str, Any]:
     """Operator-facing counts for one run (logged by "app.main reconcile"). Pure."""
     results = Counter(r.result for r in run.results)
     writes = Counter(r.write_status for r in run.results)
+    employee_ids = Counter(r.employee_id_result for r in run.results)
+    employee_id_writes = Counter(r.employee_id_write_status for r in run.results)
     return {
         "status": run.status,
         "write_mode": run.write_mode,
@@ -791,4 +1026,11 @@ def summarize_run(run: rc.BobReconciliationRun) -> Dict[str, Any]:
         "writes_succeeded": writes[rc.WRITE_SUCCESS],
         "writes_failed": writes[rc.WRITE_FAILED],
         "writes_audit_failed": writes[rc.WRITE_AUDIT_FAILED],
+        "employee_id_update_required": employee_ids[rc.EMPLOYEE_ID_UPDATE_REQUIRED],
+        "employee_id_already_synchronized": employee_ids[rc.EMPLOYEE_ID_ALREADY_SENT] + employee_ids[rc.EMPLOYEE_ID_ALREADY_IN_BENIVO],
+        "employee_id_missing_in_bob": employee_ids[rc.EMPLOYEE_ID_MISSING_IN_BOB],
+        "employee_id_conflict": employee_ids[rc.EMPLOYEE_ID_CONFLICT],
+        "employee_id_writes_attempted": sum(1 for r in run.results if r.employee_id_write_attempted),
+        "employee_id_writes_succeeded": employee_id_writes[rc.WRITE_SUCCESS],
+        "employee_id_writes_failed": employee_id_writes[rc.WRITE_FAILED],
     }

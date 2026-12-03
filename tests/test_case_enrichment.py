@@ -1,4 +1,4 @@
-"""Recruiter (Case contactRolesByType) and Recruitment Agency (ClientForm) enrichment.
+"""Recruiter (Case contactRolesByType) and Recruitment Agency (Case recruitmentAgency) enrichment.
 
 Every Benivo HTTP call is mocked at the requests layer -- nothing here
 touches UAT. Numbered comments map to the agreed test checklist.
@@ -20,7 +20,6 @@ from app.services import posting_service as posting
 
 BENIVO_POST = "app.clients.benivo_client.requests.post"
 BENIVO_PATCH = "app.clients.benivo_client.requests.patch"
-CLIENT_FORM_URL = "https://hubapi.uat.benivo.com/v3/api/ClientForm"
 EXECUTION_TIMESTAMP = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
 CASE_ID = 1013752
 REFDATA = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
@@ -42,9 +41,9 @@ ASSIGNED_RECRUITER = {"userId": "sNLchmwS", "lastName": "Rani", "userName": "ras
 PZEYGZWV_JOB_RECRUITERS = [PRIMARY_RECRUITER, ASSIGNED_RECRUITER]
 
 
-def _case_get_response(roles, status_code=200):
+def _case_get_response(roles, status_code=200, agency=None, **fields):
     response = MagicMock(status_code=status_code, content=b"{}")
-    response.json.return_value = {"caseId": 1, "contactRoles": roles}
+    response.json.return_value = {"caseId": 1, "contactRoles": roles, "recruitmentAgency": agency, **fields}
     return response
 
 
@@ -68,15 +67,12 @@ def recruiter_on(monkeypatch):
 @pytest.fixture
 def agency_on(monkeypatch):
     monkeypatch.setenv("BENIVO_AGENCY_SYNC_ENABLED", "true")
-    monkeypatch.setenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", "251")
-    monkeypatch.setattr(benivo_client, "CLIENT_FORM_URL", CLIENT_FORM_URL)
 
 
 @pytest.fixture(autouse=True)
 def flags_off_by_default(monkeypatch):
     monkeypatch.delenv("BENIVO_RECRUITER_SYNC_ENABLED", raising=False)
     monkeypatch.delenv("BENIVO_AGENCY_SYNC_ENABLED", raising=False)
-    monkeypatch.delenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", raising=False)
 
 
 def _candidate(**overrides):
@@ -114,12 +110,9 @@ def _create_ok():
     return _response(200, {"hasError": False, "data": [{"benivoId": 607336, "assignmentId": CASE_ID, "email": "jane@example.com"}]})
 
 
-def _post_side_effect(client_form_response=None):
-    """requests.post: lookup, create-user, then (optionally) ClientForm."""
-    responses = [_lookup_not_found(), _create_ok()]
-    if client_form_response is not None:
-        responses.append(client_form_response)
-    return responses
+def _post_side_effect():
+    """requests.post: lookup, then create-user. Every enrichment is a Case PATCH."""
+    return [_lookup_not_found(), _create_ok()]
 
 
 def _run(candidate, patch_responses, post_responses):
@@ -220,6 +213,30 @@ def test_sourcer_and_primary_recruiter_keys_are_ignored():
     recruiter, reason = enrichment.resolve_candidate_recruiter(candidate)
     assert recruiter is None
     assert reason
+
+
+def test_no_recruiter_custom_field_is_skipped_never_job_level_people():
+    # Applications pZBeHzwz / pYoc8zwK (2026-12-01/02): Jobvite carries NO
+    # application customField fieldCode=recruiter at all; the only arrise
+    # emails are job-level (primaryRecruiter, job.recruiters, and job
+    # customFields coordinator / senior_leader_2). None of them says who is
+    # assigned to THIS candidate, so nothing is sent.
+    reetta = {"userId": "smg7tlw2", "firstName": "Reetta", "lastName": "Laukkanen", "userName": "reetta.l@example.com"}
+    ekaterine = {"userId": "s3uRymwN", "firstName": "Ekaterine", "lastName": "K", "userName": "ekaterine.k@example.com"}
+    candidate = _candidate(
+        assigned_recruiter_email=None,
+        job_recruiters=[reetta, ekaterine],
+        source_payload={"application": {
+            "customField": [{"fieldCode": "reporting_manager", "value": "Terry Wang"}],
+            "job": {"primaryRecruiter": reetta, "recruiters": [reetta, ekaterine],
+                    "customField": [{"fieldCode": "coordinator", "value": "reetta.l@example.com"}]},
+        }},
+    )
+
+    recruiter, reason = enrichment.resolve_candidate_recruiter(candidate)
+
+    assert recruiter is None
+    assert "customField 'recruiter'" in reason
 
 
 def test_7_recruiter_payload_uses_contact_roles_by_type_never_contact_roles():
@@ -331,16 +348,13 @@ def test_recruiter_disabled_by_default_sends_nothing_extra():
 
 
 # ---------------------------------------------------------------------------
-# Agency -- pure payload
+# Agency -- pure payload / verification
 # ---------------------------------------------------------------------------
 
-def test_9_agency_payload_sends_exact_text_to_field_251():
-    payload = enrichment.build_agency_client_form_payload(CASE_ID, 251, "ARRISE_AGENCY_MAPPING_TEST_3")
+def test_9_agency_payload_is_case_patch_with_only_recruitment_agency():
+    payload = enrichment.build_agency_case_payload(CASE_ID, "ARRISE UAT Test Agency")
 
-    assert payload == {
-        "memberId": CASE_ID,
-        "clientOptions": [{"fieldId": 251, "optionId": None, "userInput": "ARRISE_AGENCY_MAPPING_TEST_3", "isClientForm": True}],
-    }
+    assert payload == {"findBy": {"caseId": CASE_ID}, "data": {"recruitmentAgency": "ARRISE UAT Test Agency"}}
 
 
 def test_9_agency_name_sent_exactly_as_stored():
@@ -352,43 +366,95 @@ def test_10_empty_agency_name_resolves_to_none(value):
     assert enrichment.resolve_agency_name(value) is None
 
 
-def test_12_agency_payload_never_carries_benivo_fields_or_other_client_options():
-    payload = enrichment.build_agency_client_form_payload(CASE_ID, 251, "Randstad Romania")
+def test_12_agency_payload_preserves_unrelated_fields_by_omission():
+    # Benivo Case PATCH is partial: only fields present in data are written.
+    # Sending ONLY recruitmentAgency is what leaves every other field --
+    # Recruiter contact role, dates, Employee ID, recruiterName -- untouched.
+    payload = enrichment.build_agency_case_payload(CASE_ID, "Randstad Romania")
 
-    assert set(payload) == {"memberId", "clientOptions"}
-    assert "benivoFields" not in payload
-    assert len(payload["clientOptions"]) == 1
-    assert payload["clientOptions"][0]["fieldId"] == 251
+    assert set(payload) == {"findBy", "data"}
+    assert set(payload["data"]) == {"recruitmentAgency"}
+    assert "recruiterName" not in json.dumps(payload)
+    assert "contactRoles" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "case, expected_error",
+    [
+        ({"recruitmentAgency": "Randstad Romania"}, None),
+        ({"recruitmentAgency": "  Randstad   Romania "}, None),
+        ({"recruitmentAgency": None}, "empty on read-back"),
+        ({}, "empty on read-back"),
+        ({"recruitmentAgency": "randstad romania"}, "differs"),
+        ({"recruitmentAgency": "Other Agency"}, "differs"),
+        (None, "empty on read-back"),
+    ],
+)
+def test_agency_read_back_verification(case, expected_error):
+    error = enrichment.verify_agency_read_back(case, "Randstad Romania")
+
+    if expected_error is None:
+        assert error is None
+    else:
+        assert expected_error in error
 
 
 # ---------------------------------------------------------------------------
 # Agency -- end-to-end through post_single_candidate (mocked HTTP)
 # ---------------------------------------------------------------------------
 
-def test_9_agency_client_form_posted_after_create(agency_on):
-    result, mock_post, _ = _run(
-        _candidate(agency_name="ARRISE_AGENCY_MAPPING_TEST_3"),
-        [_response(200, {})],
-        _post_side_effect(_response(200, {"hasError": False})),
+def test_9_agency_case_patch_sent_after_create_and_verified(agency_on, recruiter_read_back):
+    recruiter_read_back.return_value = _case_get_response([], agency="ARRISE UAT Test Agency")
+
+    result, mock_post, mock_patch = _run(
+        _candidate(agency_name="ARRISE UAT Test Agency"), [_response(200, {}), _response(204)], _post_side_effect()
     )
 
     assert result["outcome"] == "success"
-    assert mock_post.call_count == 3
-    url = mock_post.call_args_list[2].args[0]
-    body = mock_post.call_args_list[2].kwargs["json"]
-    assert url == CLIENT_FORM_URL
-    assert body == {
-        "memberId": CASE_ID,
-        "clientOptions": [{"fieldId": 251, "optionId": None, "userInput": "ARRISE_AGENCY_MAPPING_TEST_3", "isClientForm": True}],
+    assert mock_post.call_count == 2  # lookup + create only -- no ClientForm POST
+    assert mock_patch.call_count == 2
+    assert "hostJobRole" in mock_patch.call_args_list[0].kwargs["json"]["data"]  # existing UPDATE_CASE first
+    assert mock_patch.call_args_list[1].kwargs["json"] == {
+        "findBy": {"caseId": CASE_ID},
+        "data": {"recruitmentAgency": "ARRISE UAT Test Agency"},
     }
-    assert _enrichment(result, "UPDATE_CLIENT_FORM_AGENCY")["success"] is True
+    assert recruiter_read_back.call_args.args[0].endswith(f"/Case/{CASE_ID}")
+    update = _enrichment(result, "UPDATE_CASE_AGENCY")
+    assert update["success"] is True
+    assert update["status_code"] == 204
+    assert update["response_payload"]["verification"] == {"read_back_http_status": 200, "verified": True}
 
 
-def test_10_null_agency_makes_no_client_form_request(agency_on):
-    result, mock_post, _ = _run(_candidate(agency_name=None), [_response(200, {})], _post_side_effect())
+@pytest.mark.parametrize("stored", [None, "Some Other Agency"])
+def test_agency_204_with_mismatched_read_back_is_failed(agency_on, recruiter_read_back, stored):
+    recruiter_read_back.return_value = _case_get_response([], agency=stored)
+
+    result, _, _ = _run(_candidate(agency_name="Randstad Romania"), [_response(200, {}), _response(204)], _post_side_effect())
+
+    assert result["outcome"] == "success"
+    update = _enrichment(result, "UPDATE_CASE_AGENCY")
+    assert update["success"] is False
+    assert update["status_code"] == 204
+    assert "verification mismatch" in update["error_message"]
+
+
+def test_agency_read_back_http_failure_is_failed(agency_on, recruiter_read_back):
+    recruiter_read_back.return_value = _case_get_response([], status_code=404)
+
+    result, _, _ = _run(_candidate(agency_name="Randstad Romania"), [_response(200, {}), _response(204)], _post_side_effect())
+
+    update = _enrichment(result, "UPDATE_CASE_AGENCY")
+    assert update["success"] is False
+    assert "read-back failed" in update["error_message"]
+
+
+def test_10_null_agency_makes_no_agency_request(agency_on, recruiter_read_back):
+    result, mock_post, mock_patch = _run(_candidate(agency_name=None), [_response(200, {})], _post_side_effect())
 
     assert result["outcome"] == "success"
     assert mock_post.call_count == 2
+    assert mock_patch.call_count == 1  # only the existing UPDATE_CASE
+    recruiter_read_back.assert_not_called()
     assert result["enrichment_updates"] == []
 
 
@@ -398,9 +464,9 @@ def test_11_non_agency_source_is_never_sent(agency_on):
     # raw source is populated. Posting must never fall back to the raw source.
     candidate = _candidate(agency_name=None, source_payload={"application": {"sourceType": "Job board", "source": "LinkedIn"}})
 
-    result, mock_post, _ = _run(candidate, [_response(200, {})], _post_side_effect())
+    result, _, mock_patch = _run(candidate, [_response(200, {})], _post_side_effect())
 
-    assert mock_post.call_count == 2
+    assert mock_patch.call_count == 1
     assert "LinkedIn" not in json.dumps(result["enrichment_updates"])
 
 
@@ -412,34 +478,39 @@ def test_11_sync_sql_still_gates_agency_name_on_source_type_agency():
 
 
 @pytest.mark.parametrize(
-    "client_form_response",
+    "agency_response",
     [
         _response(500, {"message": "server error"}),
-        _response(200, {"hasError": True, "message": "invalid field"}),
+        _response(400, {"hasError": True, "message": "invalid field"}),
         requests.ConnectionError("connection reset"),
     ],
 )
-def test_13_agency_failure_does_not_undo_candidate_creation(agency_on, client_form_response):
-    result, _, _ = _run(_candidate(agency_name="Randstad Romania"), [_response(200, {})], _post_side_effect(client_form_response))
+def test_13_agency_failure_does_not_undo_candidate_creation(agency_on, agency_response):
+    result, _, _ = _run(_candidate(agency_name="Randstad Romania"), [_response(200, {}), agency_response], _post_side_effect())
 
     assert result["outcome"] == "success"
     assert result["benivo_user_id"] == 607336
     assert result["benivo_assignment_id"] == CASE_ID
     assert result["case_update"]["success"] is True
-    update = _enrichment(result, "UPDATE_CLIENT_FORM_AGENCY")
+    update = _enrichment(result, "UPDATE_CASE_AGENCY")
     assert update["success"] is False
     assert update["error_message"]
 
 
-def test_recruiter_and_agency_are_isolated_from_each_other(recruiter_on, agency_on):
-    result, _, _ = _run(
+def test_recruiter_and_agency_are_isolated_from_each_other(recruiter_on, agency_on, recruiter_read_back):
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency="Randstad Romania")
+
+    result, _, mock_patch = _run(
         _candidate(agency_name="Randstad Romania"),
-        [_response(200, {}), _response(500, {"message": "boom"})],
-        _post_side_effect(_response(200, {"hasError": False})),
+        [_response(200, {}), _response(500, {"message": "boom"}), _response(204)],
+        _post_side_effect(),
     )
 
+    assert mock_patch.call_count == 3  # UPDATE_CASE, Recruiter, Agency -- in that order
+    assert "contactRolesByType" in mock_patch.call_args_list[1].kwargs["json"]["data"]
+    assert mock_patch.call_args_list[2].kwargs["json"]["data"] == {"recruitmentAgency": "Randstad Romania"}
     assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is False
-    assert _enrichment(result, "UPDATE_CLIENT_FORM_AGENCY")["success"] is True
+    assert _enrichment(result, "UPDATE_CASE_AGENCY")["success"] is True
 
 
 def test_enrichment_not_attempted_when_user_already_exists(recruiter_on, agency_on):
@@ -472,8 +543,8 @@ class _FakeTransaction:
 def test_13_record_post_result_keeps_posted_and_audits_failed_enrichment(recruiter_on, agency_on):
     result, _, _ = _run(
         _candidate(agency_name="Randstad Romania"),
-        [_response(200, {}), _response(204)],
-        _post_side_effect(_response(500, {"message": "boom"})),
+        [_response(200, {}), _response(204), _response(500, {"message": "boom"})],
+        _post_side_effect(),
     )
     cursor = MagicMock()
 
@@ -486,7 +557,7 @@ def test_13_record_post_result_keeps_posted_and_audits_failed_enrichment(recruit
         ("CREATE_USER", "SUCCESS"),
         ("UPDATE_CASE", "SUCCESS"),
         ("UPDATE_CASE_RECRUITER", "SUCCESS"),
-        ("UPDATE_CLIENT_FORM_AGENCY", "FAILED"),
+        ("UPDATE_CASE_AGENCY", "FAILED"),
     ]
     agency_row = inserts[3]
     assert agency_row[10] == CASE_ID  # benivo_assignment_id -> retry target
@@ -531,7 +602,6 @@ def test_enrichment_actions_are_not_posting_result_actions():
 
 def test_dry_run_preview_shows_masked_recruiter_and_agency_payloads(monkeypatch):
     monkeypatch.setenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", "false")
-    monkeypatch.setenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", "251")
 
     with patch(BENIVO_POST) as mock_post, patch(BENIVO_PATCH) as mock_patch:
         previews = posting.post_candidates([_candidate(agency_name="Randstad Romania")], dry_run=True)
@@ -544,51 +614,19 @@ def test_dry_run_preview_shows_masked_recruiter_and_agency_payloads(monkeypatch)
         "name": "Mapping RecruiterTest",
         "email": "m***@example.com",
     }
-    assert preview["agency_payload_preview"]["clientOptions"][0]["userInput"] == "Randstad Romania"
+    assert preview["agency_payload_preview"] == {"findBy": {"caseId": None}, "data": {"recruitmentAgency": "Randstad Romania"}}
 
 
 # ---------------------------------------------------------------------------
 # Client / config / repository
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("status_code, body", [(200, {"hasError": False}), (204, None)])
-def test_update_client_form_success(monkeypatch, status_code, body):
-    monkeypatch.setattr(benivo_client, "CLIENT_FORM_URL", CLIENT_FORM_URL)
-
-    with patch(BENIVO_POST, return_value=_response(status_code, body)) as mock_post:
-        result = benivo_client.update_client_form("fake-token", {"memberId": 1})
-
-    assert result["success"] is True
-    assert result["status_code"] == status_code
-    assert mock_post.call_args.args[0] == CLIENT_FORM_URL
-
-
-def test_update_client_form_reports_non_json_body(monkeypatch):
-    monkeypatch.setattr(benivo_client, "CLIENT_FORM_URL", CLIENT_FORM_URL)
-    response = MagicMock(status_code=502, content=b"<html>")
-    response.json.side_effect = ValueError("no json")
-
-    with patch(BENIVO_POST, return_value=response):
-        result = benivo_client.update_client_form("fake-token", {"memberId": 1})
-
-    assert result["success"] is False
-    assert "not valid JSON" in result["error"]
-
-
-def test_update_client_form_without_url_never_calls_http(monkeypatch):
-    monkeypatch.setattr(benivo_client, "CLIENT_FORM_URL", None)
-
-    with patch(BENIVO_POST) as mock_post:
-        result = benivo_client.update_client_form("fake-token", {"memberId": 1})
-
-    assert result["success"] is False
-    mock_post.assert_not_called()
-
-
-@pytest.mark.parametrize("raw, expected", [("251", 251), (" 251 ", 251), ("", None), ("0", None), ("-1", None), ("abc", None)])
-def test_agency_field_id_parsing(monkeypatch, raw, expected):
-    monkeypatch.setenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", raw)
-    assert config.benivo_agency_client_form_field_id() == expected
+def test_client_form_integration_is_removed():
+    assert not hasattr(benivo_client, "update_client_form")
+    assert not hasattr(benivo_client, "CLIENT_FORM_URL")
+    assert not hasattr(config, "BENIVO_CLIENT_FORM_URL")
+    assert not hasattr(config, "benivo_agency_client_form_field_id")
+    assert not hasattr(enrichment, "build_agency_client_form_payload")
 
 
 def test_enrichment_flags_default_false():
@@ -596,22 +634,10 @@ def test_enrichment_flags_default_false():
     assert config.benivo_agency_sync_enabled() is False
 
 
-def test_validate_fails_when_agency_enabled_without_url_or_field_id(monkeypatch):
+def test_validate_passes_when_agency_enabled_without_any_client_form_setting(monkeypatch):
     monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x"})
     monkeypatch.setattr(config, "BENIVO_GRANT_TYPE", "client_credentials")
-    monkeypatch.setattr(config, "BENIVO_CLIENT_FORM_URL", None)
     monkeypatch.setenv("BENIVO_AGENCY_SYNC_ENABLED", "true")
-
-    with pytest.raises(RuntimeError, match="BENIVO_CLIENT_FORM_URL.*BENIVO_AGENCY_CLIENT_FORM_FIELD_ID"):
-        config.validate()
-
-
-def test_validate_passes_when_agency_enabled_and_configured(monkeypatch):
-    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x"})
-    monkeypatch.setattr(config, "BENIVO_GRANT_TYPE", "client_credentials")
-    monkeypatch.setattr(config, "BENIVO_CLIENT_FORM_URL", CLIENT_FORM_URL)
-    monkeypatch.setenv("BENIVO_AGENCY_SYNC_ENABLED", "true")
-    monkeypatch.setenv("BENIVO_AGENCY_CLIENT_FORM_FIELD_ID", "251")
 
     config.validate()
 

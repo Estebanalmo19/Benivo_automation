@@ -87,6 +87,15 @@ ACTION_UPDATE_CASE = "UPDATE_CASE"
 # (POSTING_RESULT_ACTIONS) because it is not a candidate posting.
 ACTION_UPDATE_BOB_DATES = "UPDATE_BOB_DATES"
 
+# HiBob company Employee ID -> Benivo Case data.employeeId (same Case PATCH
+# endpoint, verified by GET read-back) -- see bob_reconciliation_service.py.
+# One-shot per application, unlike UPDATE_BOB_DATES: an Employee ID is only
+# ever written into an EMPTY Benivo field (a different existing value is
+# reported, never overwritten), so the terminal-status unique index
+# (migrations/0011) allowing one SUCCESS per (application_eid, action) is
+# exactly right. Not in POSTING_RESULT_ACTIONS.
+ACTION_UPDATE_BOB_EMPLOYEE_ID = "UPDATE_BOB_EMPLOYEE_ID"
+
 # Post-create enrichment calls, each made (when enabled) after a successful
 # create-user and audited as its own post_log row, independent of
 # UPDATE_CASE -- see app/services/case_enrichment_service.py. One-shot per
@@ -96,9 +105,11 @@ ACTION_UPDATE_BOB_DATES = "UPDATE_BOB_DATES"
 # later but a successful one is never duplicated. Not in
 # POSTING_RESULT_ACTIONS: the Posting Results sheet is unchanged.
 #   UPDATE_CASE_RECRUITER     -- PATCH /clients/v1/Case, contactRolesByType.Recruiter
-#   UPDATE_CLIENT_FORM_AGENCY -- POST /v3/api/ClientForm, Recruitment Agency field
+#   UPDATE_CASE_AGENCY        -- PATCH /clients/v1/Case, data.recruitmentAgency
+# (UPDATE_CLIENT_FORM_AGENCY, the earlier ClientForm attempt, was never
+# written outside isolated UAT tests -- no post_log row carries it.)
 ACTION_UPDATE_CASE_RECRUITER = "UPDATE_CASE_RECRUITER"
-ACTION_UPDATE_CLIENT_FORM_AGENCY = "UPDATE_CLIENT_FORM_AGENCY"
+ACTION_UPDATE_CASE_AGENCY = "UPDATE_CASE_AGENCY"
 
 # The candidate-posting actions shown in the "Posting Results" report sheet.
 POSTING_RESULT_ACTIONS = (ACTION_CREATE_USER, ACTION_UPDATE_CASE)

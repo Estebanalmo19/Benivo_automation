@@ -60,7 +60,7 @@ def get_post_log_rows_for_run(run_id: str) -> List[Dict[str, Any]]:
 def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_attempts: int) -> List[Dict[str, Any]]:
     """
     Cases owed one post-create enrichment `action` (UPDATE_CASE_RECRUITER /
-    UPDATE_CLIENT_FORM_AGENCY), oldest first. A case qualifies only if ALL:
+    UPDATE_CASE_AGENCY), oldest first. A case qualifies only if ALL:
       - it has a CREATE_USER/SUCCESS row (a case THIS automation created --
         ALREADY_EXISTS is deliberately excluded, see enrichment_retry_service)
         with a stored benivo_assignment_id (= Benivo caseId/memberId),

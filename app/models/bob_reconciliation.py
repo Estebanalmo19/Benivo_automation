@@ -83,6 +83,17 @@ WRITE_FAILED = "FAILED"  # Benivo error / transport failure (audited as FAILED w
 # state does NOT advance, so the next run re-sends the same (idempotent) PATCH.
 WRITE_AUDIT_FAILED = "AUDIT_FAILED"
 
+# --- Employee ID (HiBob work.employeeIdInCompany -> Benivo Case employeeId) ----------
+# Evaluated independently of the dates, for every case whose HiBob record was
+# selected (MATCH_SELECTED). It reuses the same write gates and write_status
+# values (employee_id_write_status), but its own audit action.
+EMPLOYEE_ID_NOT_EVALUATED = "NOT_EVALUATED"  # no HiBob record selected (identity/selection failed closed)
+EMPLOYEE_ID_MISSING_IN_BOB = "MISSING_IN_BOB"  # HiBob has no Employee ID: nothing sent, Benivo never cleared
+EMPLOYEE_ID_ALREADY_SENT = "ALREADY_SENT"  # an UPDATE_BOB_EMPLOYEE_ID/SUCCESS row already carries this value
+EMPLOYEE_ID_ALREADY_IN_BENIVO = "ALREADY_IN_BENIVO"  # Benivo read-back already holds this exact value
+EMPLOYEE_ID_UPDATE_REQUIRED = "UPDATE_REQUIRED"  # not yet sent; Benivo checked (and written if empty) when gates are open
+EMPLOYEE_ID_CONFLICT = "CONFLICT"  # Benivo (or what we sent) holds a DIFFERENT non-empty value: reported, never overwritten
+
 # --- Step-level write mode ------------------------------------------------------------
 WRITE_MODE_ENABLED = "ENABLED"
 WRITE_MODE_DISABLED = "DISABLED"
@@ -126,6 +137,14 @@ class BobReconciliationResult:
     http_status_code: Optional[int] = None
     write_error: Optional[str] = None
     checked_at: Optional[datetime] = None
+    # Employee ID -- independent of the date comparison/write above.
+    bob_employee_id: Optional[str] = None  # selected profile's raw_work_employeeidincompany (never hibob_root_id)
+    benivo_employee_id: Optional[str] = None  # Case employeeId as read back (or as last sent) when known
+    employee_id_result: str = EMPLOYEE_ID_NOT_EVALUATED
+    employee_id_write_status: Optional[str] = None
+    employee_id_write_attempted: bool = False
+    employee_id_http_status_code: Optional[int] = None
+    employee_id_error: Optional[str] = None
 
 
 @dataclass

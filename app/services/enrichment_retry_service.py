@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app import config
 from app.clients import benivo_client
-from app.models.domain import ACTION_UPDATE_CASE_RECRUITER, ACTION_UPDATE_CLIENT_FORM_AGENCY
+from app.models.domain import ACTION_UPDATE_CASE_RECRUITER, ACTION_UPDATE_CASE_AGENCY
 from app.repositories import post_log_repository
 from app.services import case_enrichment_service, posting_service
 
@@ -54,7 +54,7 @@ def _agency_ready(candidate: Dict[str, Any]) -> bool:
 # exact functions the inline path uses, so a retry builds the same payload.
 _ACTIONS: Tuple[Tuple[str, Callable[[], bool], Callable[[Dict[str, Any]], bool], Callable[..., Optional[Dict[str, Any]]]], ...] = (
     (ACTION_UPDATE_CASE_RECRUITER, config.benivo_recruiter_sync_enabled, _recruiter_ready, posting_service.sync_recruiter),
-    (ACTION_UPDATE_CLIENT_FORM_AGENCY, config.benivo_agency_sync_enabled, _agency_ready, posting_service.sync_agency),
+    (ACTION_UPDATE_CASE_AGENCY, config.benivo_agency_sync_enabled, _agency_ready, posting_service.sync_agency),
 )
 
 

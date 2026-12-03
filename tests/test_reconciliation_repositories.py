@@ -117,7 +117,7 @@ def test_normalize_email():
 # Last-known-sent history, audit insert, Posting Results scoping, migration 0011
 # ---------------------------------------------------------------------------
 
-def test_date_history_reads_only_successful_create_user_and_update_bob_dates_in_posted_at_order():
+def test_date_history_reads_only_successful_create_user_bob_dates_and_employee_id_rows_in_posted_at_order():
     t0 = datetime(2026, 10, 2, tzinfo=timezone.utc)
     rows = [
         {"application_eid": "A", "action": "CREATE_USER", "status": "SUCCESS", "request_payload": {}, "posted_at": t0, "id": 1},
@@ -130,7 +130,7 @@ def test_date_history_reads_only_successful_create_user_and_update_bob_dates_in_
         history = reconciliation_repository.get_successful_date_history(["B", "A", None, "A"])
 
     sql, params = cursor.execute.call_args[0]
-    assert params == {"application_eids": ["A", "B"], "actions": ["CREATE_USER", "UPDATE_BOB_DATES"], "status": "SUCCESS"}
+    assert params == {"application_eids": ["A", "B"], "actions": ["CREATE_USER", "UPDATE_BOB_DATES", "UPDATE_BOB_EMPLOYEE_ID"], "status": "SUCCESS"}
     assert "status = %(status)s" in sql and "action = ANY(%(actions)s)" in sql
     assert "ORDER BY application_eid, posted_at, id" in sql and "created_at" not in sql
     assert [r["id"] for r in history["A"]] == [1, 2] and len(history["B"]) == 1
