@@ -95,13 +95,13 @@ def test_post_single_candidate_reports_already_exists_without_calling_create():
         "data": {"user": {"email": "jane@example.com", "benivoId": 1}, "assignments": []},
     }
 
-    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
     candidate = {
         "application_eid": "APP-1",
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 1, 1),
         "is_vip": False,
     }
@@ -156,7 +156,7 @@ def test_post_single_candidate_includes_start_date_audit_fields():
 
 def test_dry_run_never_calls_create_user_or_lookup_with_reference_data_disabled(monkeypatch):
     monkeypatch.delenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", raising=False)
-    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "start_date": None, "is_vip": False}]
+    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": None, "is_vip": False}]
 
     with patch(BENIVO_POST) as mock_post, patch(BENIVO_GET) as mock_get:
         results = posting.post_candidates(candidates, dry_run=True)
@@ -173,9 +173,9 @@ def test_dry_run_with_reference_data_enabled_fetches_refdata_but_never_creates_u
     token_response.json.return_value = {"access_token": "fake-token"}
 
     refdata_response = MagicMock(status_code=200)
-    refdata_response.json.return_value = {"hasError": False, "data": {"offices": [{"id": "off-1", "officeName": "Serbia (Live Casino)"}]}}
+    refdata_response.json.return_value = {"hasError": False, "data": {"offices": [{"id": "off-1", "officeName": "Serbia (ARRISE Live)"}]}}
 
-    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "start_date": None, "is_vip": False}]
+    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": None, "is_vip": False}]
 
     with patch(BENIVO_POST, return_value=token_response) as mock_post, patch(BENIVO_GET, return_value=refdata_response) as mock_get:
         results = posting.post_candidates(candidates, dry_run=True)
@@ -184,12 +184,12 @@ def test_dry_run_with_reference_data_enabled_fetches_refdata_but_never_creates_u
     mock_post.assert_called_once()  # only the token POST -- never create_user/lookup
     assert results[0]["office_resolved"] is True
     assert results[0]["payload"]["officeId"] == "off-1"
-    assert results[0]["payload"]["officeName"] == "Serbia (Live Casino)"
+    assert results[0]["payload"]["officeName"] == "Serbia (ARRISE Live)"
 
 
 def test_dry_run_preview_includes_population_name(monkeypatch):
     monkeypatch.delenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", raising=False)
-    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "start_date": None, "is_vip": False}]
+    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": None, "is_vip": False}]
 
     with patch(BENIVO_POST) as mock_post, patch(BENIVO_GET) as mock_get:
         results = posting.post_candidates(candidates, dry_run=True)
@@ -217,7 +217,7 @@ def test_dry_run_preview_includes_home_country_and_case_update_payload(monkeypat
             "email": "jane@example.com",
             "first_name": "Jane",
             "last_name": "Doe",
-            "workplace": "Serbia Live Casino",
+            "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade",
             "start_date": None,
             "is_vip": False,
             "job_title": "Game Presenter",
@@ -246,7 +246,7 @@ def test_dry_run_preview_includes_home_country_and_case_update_payload(monkeypat
 
 def test_dry_run_preview_reports_calculated_source_when_jobvite_date_missing(monkeypatch):
     monkeypatch.delenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", raising=False)
-    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "start_date": None, "is_vip": False}]
+    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": None, "is_vip": False}]
 
     with patch(BENIVO_POST) as mock_post, patch(BENIVO_GET) as mock_get:
         results = posting.post_candidates(candidates, dry_run=True)
@@ -260,7 +260,7 @@ def test_dry_run_preview_reports_calculated_source_when_jobvite_date_missing(mon
 
 def test_dry_run_preview_reports_jobvite_source_when_start_date_present(monkeypatch):
     monkeypatch.delenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", raising=False)
-    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "start_date": datetime.date(2026, 3, 1), "is_vip": False}]
+    candidates = [{"application_eid": "APP-1", "email": "jane@example.com", "first_name": "Jane", "last_name": "Doe", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": datetime.date(2026, 3, 1), "is_vip": False}]
 
     with patch(BENIVO_POST) as mock_post, patch(BENIVO_GET) as mock_get:
         results = posting.post_candidates(candidates, dry_run=True)
@@ -280,7 +280,7 @@ def test_post_candidates_generates_execution_timestamp_once_per_run(monkeypatch)
     # keeps working correctly while datetime.now() is frozen.
     monkeypatch.delenv("BENIVO_ALLOW_REFERENCE_DATA_CALLS", raising=False)
     candidates = [
-        {"application_eid": f"APP-{i}", "email": f"a{i}@example.com", "first_name": "A", "last_name": "B", "workplace": "Serbia Live Casino", "start_date": None, "is_vip": False}
+        {"application_eid": f"APP-{i}", "email": f"a{i}@example.com", "first_name": "A", "last_name": "B", "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade", "start_date": None, "is_vip": False}
         for i in range(4)
     ]
 
@@ -309,7 +309,7 @@ def test_build_benivo_payload_non_vip_non_gp_shuffler_sends_tier_3():
     # Confirmed 2026-09-04 business rule: no Game Presenter/Shuffler
     # dealer_shuffler value and mobility_vip != Yes -> Population "Tier 3".
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "start_date": None}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     assert posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))["policy"] == "Tier 3"
 
@@ -318,7 +318,7 @@ def test_build_benivo_payload_vip_non_gp_shuffler_resolves_to_tier_1_and_validat
     # Confirmed 2026-09-04 business rule: no Game Presenter/Shuffler
     # dealer_shuffler value and mobility_vip == Yes -> Population "Tier 1".
     candidate_vip = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": True, "start_date": None}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate_vip, office, datetime.date(2026, 1, 1))
     assert payload["policy"] == "Tier 1"
@@ -332,7 +332,7 @@ def test_build_benivo_payload_presenter_overrides_vip_status():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com",
         "is_vip": True, "start_date": None, "dealer_shuffler": "Presenter",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
     assert payload["policy"] == "Game Presenters and Shufflers"
@@ -343,7 +343,7 @@ def test_build_benivo_payload_shuffler_sends_gp_and_shufflers():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com",
         "is_vip": False, "start_date": None, "dealer_shuffler": "Shuffler",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
     assert payload["policy"] == "Game Presenters and Shufflers"
@@ -358,7 +358,7 @@ def test_build_benivo_payload_dealer_is_gp_and_shufflers():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com",
         "is_vip": True, "start_date": None, "dealer_shuffler": "Dealer",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
     assert payload["policy"] == "Game Presenters and Shufflers"
@@ -372,7 +372,7 @@ def test_build_benivo_payload_na_dealer_shuffler_falls_back_to_is_vip_rule():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com",
         "is_vip": True, "start_date": None, "dealer_shuffler": "n/a",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
     assert payload["policy"] == "Tier 1"
@@ -384,7 +384,7 @@ def test_build_benivo_payload_sends_effective_start_date_not_raw_candidate_start
     # from candidate["start_date"] (which may be None here even though a
     # calculated date was already resolved upstream).
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "start_date": None}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 11, 1))
 
@@ -396,7 +396,7 @@ def test_build_benivo_payload_never_includes_job_title():
     # name exists in create-user, so it must never be sent there (it goes
     # to the Case PATCH's hostJobRole instead -- see build_case_update_payload).
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "job_title": "Business Intelligence (BI) Specialist"}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -408,7 +408,7 @@ def test_build_benivo_payload_includes_home_country():
     # Confirmed 2026-08-10 by Gina (Benivo): create-user must populate
     # homeCountry from candidates.home_country.
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "home_country": "Serbia"}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -417,7 +417,7 @@ def test_build_benivo_payload_includes_home_country():
 
 def test_build_benivo_payload_home_country_none_when_missing():
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -429,7 +429,7 @@ def test_build_benivo_payload_falls_back_to_current_country():
     # candidate_home_country has real gaps that Jobvite's own
     # current-location country field (current_country) reliably fills.
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "home_country": None, "current_country": "Belarus"}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -438,7 +438,7 @@ def test_build_benivo_payload_falls_back_to_current_country():
 
 def test_build_benivo_payload_prefers_home_country_over_current_country():
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False, "home_country": "Georgia", "current_country": "Serbia"}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -464,15 +464,32 @@ def test_build_case_update_payload_sends_only_confirmed_fields():
 
 
 def test_build_case_update_payload_handles_missing_fields():
+    # Nothing resolves: both keys are omitted -- never null, which would
+    # clear the Benivo value (Case updates are partial).
     payload = posting.build_case_update_payload({}, case_id=None)
 
-    assert payload == {
-        "findBy": {"caseId": None},
-        "data": {
-            "hostJobRole": None,
-            "homeLocation": {"country": None},
-        },
-    }
+    assert payload == {"findBy": {"caseId": None}, "data": {}}
+
+
+@pytest.mark.parametrize("job_title", [None, "", "   ", "\t\n", 123])
+def test_build_case_update_payload_omits_missing_or_blank_job_title(job_title):
+    payload = posting.build_case_update_payload({"job_title": job_title, "home_country": "Serbia"}, case_id=1)
+
+    assert payload["data"] == {"homeLocation": {"country": "RS"}}
+
+
+@pytest.mark.parametrize(
+    "job_title, expected",
+    [
+        ("Game Presenter", "Game Presenter"),
+        ("  Game   Presenter \n", "Game Presenter"),  # whitespace only; case kept
+        ("Chief Fun Officer", "Chief Fun Officer"),  # unseen title: Benivo creates the option
+    ],
+)
+def test_build_case_update_payload_sends_jobvite_title_as_host_job_role(job_title, expected):
+    payload = posting.build_case_update_payload({"job_title": job_title, "home_country": "Serbia"}, case_id=1)
+
+    assert payload["data"] == {"hostJobRole": expected, "homeLocation": {"country": "RS"}}
 
 
 def test_build_case_update_payload_falls_back_to_current_country():
@@ -493,14 +510,15 @@ def test_build_case_update_payload_converts_country_name_to_iso2():
     assert payload["data"]["homeLocation"]["country"] == "US"
 
 
-def test_build_case_update_payload_country_none_when_unresolvable():
-    # Fails safely: a country with no confirmed ISO mapping must never send
-    # a guessed code -- None, same as any other unconfirmed field.
+def test_build_case_update_payload_omits_home_location_when_unresolvable():
+    # Fails safely: a country with no confirmed ISO mapping never sends a
+    # guessed code -- and never null either, which would clear the Benivo
+    # value. homeLocation is omitted; hostJobRole is still sent.
     candidate = {"job_title": "Game Presenter", "home_country": "Neverland"}
 
     payload = posting.build_case_update_payload(candidate, case_id=1010644)
 
-    assert payload["data"]["homeLocation"]["country"] is None
+    assert payload["data"] == {"hostJobRole": "Game Presenter"}
 
 
 def test_build_case_update_payload_agrees_with_create_user_payload_on_underlying_country():
@@ -512,7 +530,7 @@ def test_build_case_update_payload_agrees_with_create_user_payload_on_underlying
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "job_title": "Game Presenter", "home_country": None, "current_country": "Belarus",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     create_payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
     case_payload = posting.build_case_update_payload(candidate, case_id=1)
@@ -544,13 +562,13 @@ def test_post_single_candidate_calls_case_patch_after_successful_create_user():
     case_response = MagicMock(status_code=200, content=b"{}")
     case_response.json.return_value = {"hasError": False}
 
-    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
     candidate = {
         "application_eid": "APP-1",
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 1, 1),
         "is_vip": False,
         "job_title": "Game Presenter",
@@ -581,13 +599,13 @@ def test_post_single_candidate_case_patch_succeeds_on_204_no_content():
     # No Content response must be recorded as success=True, not FAILED.
     case_response = MagicMock(status_code=204, content=b"")
 
-    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
     candidate = {
         "application_eid": "APP-1",
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 1, 1),
         "is_vip": False,
         "job_title": "Game Presenter",
@@ -608,13 +626,13 @@ def test_post_single_candidate_case_patch_failure_does_not_change_outcome():
     case_response = MagicMock(status_code=500, content=b"{}")
     case_response.json.return_value = {"message": "server error"}
 
-    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
     candidate = {
         "application_eid": "APP-1",
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 1, 1),
         "is_vip": False,
         "job_title": "Game Presenter",
@@ -640,13 +658,13 @@ def test_case_patch_not_attempted_when_user_already_exists():
         "data": {"user": {"email": "jane@example.com", "benivoId": 1}, "assignments": [{"assignmentId": 99}]},
     }
 
-    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+    refdata = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
     candidate = {
         "application_eid": "APP-1",
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 1, 1),
         "is_vip": False,
     }
@@ -925,7 +943,7 @@ def test_record_post_result_uses_one_transaction_for_both_writes():
     assert mock_cursor.execute.call_count == 2
 
     insert_sql, insert_params = mock_cursor.execute.call_args_list[0][0]
-    assert "INSERT INTO benivo.post_log" in insert_sql
+    assert "INSERT INTO post_log" in insert_sql
     assert "posted_at" in insert_sql
     assert "processed_at" not in insert_sql
     assert "http_status_code" in insert_sql
@@ -941,7 +959,7 @@ def test_record_post_result_uses_one_transaction_for_both_writes():
     assert insert_params[-1] == 200  # http_status_code -- last positional param before posted_at=NOW()
 
     update_sql, update_params = mock_cursor.execute.call_args_list[1][0]
-    assert "UPDATE benivo.candidates" in update_sql
+    assert "UPDATE candidates" in update_sql
     assert update_params[0] == "POSTED"
     assert update_params[-1] == "APP-1"
 
@@ -989,14 +1007,14 @@ def test_record_post_result_writes_case_update_row_when_present():
     assert mock_cursor.execute.call_count == 3
 
     case_insert_sql, case_insert_params = mock_cursor.execute.call_args_list[1][0]
-    assert "INSERT INTO benivo.post_log" in case_insert_sql
+    assert "INSERT INTO post_log" in case_insert_sql
     assert case_insert_params[0] == "run-123"  # run_id
     assert case_insert_params[1] == "APP-1"  # application_eid
     assert case_insert_params[4] == "UPDATE_CASE"  # action
     assert case_insert_params[5] == "FAILED"  # status
 
     update_sql, update_params = mock_cursor.execute.call_args_list[2][0]
-    assert "UPDATE benivo.candidates" in update_sql
+    assert "UPDATE candidates" in update_sql
     assert update_params[0] == "POSTED"  # driven by CREATE_USER outcome, not the failed case_update
 
 
@@ -1083,7 +1101,7 @@ def test_build_benivo_payload_never_includes_agency_name():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "agency_name": "Randstad Romania",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1118,7 +1136,7 @@ def test_build_benivo_payload_both_phone_and_gender_valid_both_included():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "phone_number": "+44 7700 900123", "gender": "Female",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1132,7 +1150,7 @@ def test_build_benivo_payload_only_gender_valid_phone_omitted():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "phone_number": "0721123456", "gender": "Male",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1146,7 +1164,7 @@ def test_build_benivo_payload_only_phone_valid_gender_omitted():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "phone_number": "+40-721-123-456", "gender": "Undefined",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1160,7 +1178,7 @@ def test_build_benivo_payload_neither_valid_original_key_set_unchanged():
         "first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False,
         "phone_number": None, "gender": "Undefined",
     }
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1173,7 +1191,7 @@ def test_build_benivo_payload_missing_phone_and_gender_keys_entirely_unchanged()
     # Candidate dict without these keys at all (e.g. older/partial fixtures)
     # must behave identically to explicit None -- never raise, never guess.
     candidate = {"first_name": "Jane", "last_name": "Doe", "email": "j@example.com", "is_vip": False}
-    office = {"officeId": "id-1", "officeName": "Serbia (Live Casino)"}
+    office = {"officeId": "id-1", "officeName": "Serbia (ARRISE Live)"}
 
     payload = posting.build_benivo_payload(candidate, office, datetime.date(2026, 1, 1))
 
@@ -1197,3 +1215,5 @@ def test_build_case_update_payload_never_includes_phone_or_gender():
     }
     assert "+1234567890" not in str(payload)
     assert "Male" not in str(payload)
+
+

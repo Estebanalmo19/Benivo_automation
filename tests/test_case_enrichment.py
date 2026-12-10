@@ -22,7 +22,7 @@ BENIVO_POST = "app.clients.benivo_client.requests.post"
 BENIVO_PATCH = "app.clients.benivo_client.requests.patch"
 EXECUTION_TIMESTAMP = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
 CASE_ID = 1013752
-REFDATA = {"offices": [{"id": "office-1", "officeName": "Colombia (Live Casino)"}]}
+REFDATA = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
 
 # Real Jobvite job.recruiters[] entry shape (confirmed 2026-11-24): no
 # "email" key, userName holds it.
@@ -82,7 +82,7 @@ def _candidate(**overrides):
         "email": "jane@example.com",
         "first_name": "Jane",
         "last_name": "Doe",
-        "workplace": "Colombia Live Casino",
+        "workplace": "Colombia Live Casino", "job_company": "ARRISE Live", "location": "Colombia, Bogota",
         "start_date": datetime.date(2026, 12, 1),
         "is_vip": False,
         "job_title": "Game Presenter",
@@ -272,7 +272,7 @@ def test_1_recruiter_patch_sent_after_create_and_case_update(recruiter_on):
     assert mock_patch.call_count == 2
     first_body = mock_patch.call_args_list[0].kwargs["json"]
     second_body = mock_patch.call_args_list[1].kwargs["json"]
-    assert "hostJobRole" in first_body["data"]  # existing UPDATE_CASE first, unchanged
+    assert first_body["data"] == {"hostJobRole": "Game Presenter", "homeLocation": {"country": "RS"}}  # existing UPDATE_CASE first
     assert second_body == {
         "findBy": {"caseId": CASE_ID},
         "data": {"contactRolesByType": {"Recruiter": {"name": "Mapping RecruiterTest", "email": "mapping.recruiter.test@example.com"}}},
@@ -413,7 +413,7 @@ def test_9_agency_case_patch_sent_after_create_and_verified(agency_on, recruiter
     assert result["outcome"] == "success"
     assert mock_post.call_count == 2  # lookup + create only -- no ClientForm POST
     assert mock_patch.call_count == 2
-    assert "hostJobRole" in mock_patch.call_args_list[0].kwargs["json"]["data"]  # existing UPDATE_CASE first
+    assert mock_patch.call_args_list[0].kwargs["json"]["data"] == {"hostJobRole": "Game Presenter", "homeLocation": {"country": "RS"}}  # existing UPDATE_CASE first
     assert mock_patch.call_args_list[1].kwargs["json"] == {
         "findBy": {"caseId": CASE_ID},
         "data": {"recruitmentAgency": "ARRISE UAT Test Agency"},
@@ -552,7 +552,7 @@ def test_13_record_post_result_keeps_posted_and_audits_failed_enrichment(recruit
         posting.record_post_result(_candidate(agency_name="Randstad Romania"), result, run_id="run-1")
 
     mock_transaction.assert_called_once()
-    inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO benivo.post_log" in c.args[0]]
+    inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO post_log" in c.args[0]]
     assert [(p[4], p[5]) for p in inserts] == [
         ("CREATE_USER", "SUCCESS"),
         ("UPDATE_CASE", "SUCCESS"),
@@ -564,7 +564,7 @@ def test_13_record_post_result_keeps_posted_and_audits_failed_enrichment(recruit
     assert agency_row[-1] == 500  # http_status_code
 
     update_sql, update_params = cursor.execute.call_args_list[-1].args
-    assert "UPDATE benivo.candidates" in update_sql
+    assert "UPDATE candidates" in update_sql
     assert update_params[0] == "POSTED"
 
 
@@ -635,7 +635,8 @@ def test_enrichment_flags_default_false():
 
 
 def test_validate_passes_when_agency_enabled_without_any_client_form_setting(monkeypatch):
-    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x"})
+    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x", **{n: "https://externalapi.uat.benivo.com/x" for n in config.BENIVO_URL_SETTING_NAMES}})
+    monkeypatch.setattr(config, "DB_SCHEMA", "benivo")
     monkeypatch.setattr(config, "BENIVO_GRANT_TYPE", "client_credentials")
     monkeypatch.setenv("BENIVO_AGENCY_SYNC_ENABLED", "true")
 
@@ -661,3 +662,74 @@ def test_posting_queries_select_assigned_recruiter_reporting_queries_do_not():
 
     assert "AS assigned_recruiter_email" in cursor.execute.call_args.args[0]
     assert "AS job_recruiters" in cursor.execute.call_args.args[0]
+
+
+
+
+# ---------------------------------------------------------------------------
+# Job Title (Mobility final decision 2026-12): the Jobvite title is sent as
+# hostJobRole (Benivo may create the option); missing/blank is omitted. Job
+# Title never blocks create-user, the Case PATCH or Recruiter/Agency.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "job_title, expected_data",
+    [
+        ("Game Presenter", {"hostJobRole": "Game Presenter", "homeLocation": {"country": "RS"}}),
+        ("  Chief  Fun Officer ", {"hostJobRole": "Chief Fun Officer", "homeLocation": {"country": "RS"}}),
+        (None, {"homeLocation": {"country": "RS"}}),
+        ("   ", {"homeLocation": {"country": "RS"}}),
+    ],
+)
+def test_job_title_sent_when_present_omitted_when_blank_and_enrichment_still_runs(
+    job_title, expected_data, recruiter_on, agency_on, recruiter_read_back
+):
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency="ARRISE UAT Test Agency")
+
+    result, mock_post, mock_patch = _run(
+        _candidate(job_title=job_title, agency_name="ARRISE UAT Test Agency"),
+        [_response(200, {}), _response(204), _response(204)],
+        _post_side_effect(),
+    )
+
+    assert result["outcome"] == "success"  # candidate creation not blocked
+    assert mock_post.call_count == 2  # lookup + create-user only -- no separate Job Title call
+    assert mock_patch.call_args_list[0].kwargs["json"] == {"findBy": {"caseId": CASE_ID}, "data": expected_data}
+    assert result["case_update"]["success"] is True
+    assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True
+    assert _enrichment(result, "UPDATE_CASE_AGENCY")["success"] is True
+    for call in mock_patch.call_args_list:
+        assert call.kwargs["json"]["data"].get("hostJobRole", "x") not in (None, "")
+
+
+def test_rejected_job_title_patch_does_not_block_creation_or_enrichment(recruiter_on, agency_on, recruiter_read_back):
+    # Benivo rejects the Case PATCH (e.g. a Job Title it won't accept): the
+    # failure is recorded on case_update only; create-user stays success and
+    # Recruiter/Agency still run.
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency="ARRISE UAT Test Agency")
+
+    result, _mock_post, mock_patch = _run(
+        _candidate(job_title="Chief Fun Officer", agency_name="ARRISE UAT Test Agency"),
+        [_response(400, {"hasError": True}), _response(204), _response(204)],
+        _post_side_effect(),
+    )
+
+    assert result["outcome"] == "success"
+    assert result["case_update"]["success"] is False
+    assert mock_patch.call_count == 3
+    assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True
+    assert _enrichment(result, "UPDATE_CASE_AGENCY")["success"] is True
+
+
+def test_case_patch_skipped_when_nothing_resolves_and_enrichment_still_runs(recruiter_on, recruiter_read_back):
+    # No Job Title and no resolvable home country: no empty/null Case PATCH
+    # is sent (no UPDATE_CASE row), Recruiter still runs.
+    result, _mock_post, mock_patch = _run(
+        _candidate(job_title="  ", home_country="Neverland"), [_response(204)], _post_side_effect()
+    )
+
+    assert result["outcome"] == "success"
+    assert result["case_update"] is None
+    assert mock_patch.call_count == 1
+    assert "contactRolesByType" in mock_patch.call_args_list[0].kwargs["json"]["data"]
+    assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True

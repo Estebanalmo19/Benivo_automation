@@ -55,7 +55,7 @@ def resolve_effective_start_date(
     """
     Returns (effective_start_date, start_date_source).
 
-    jobvite_start_date is whatever benivo.candidates.start_date currently
+    jobvite_start_date is whatever candidates.start_date currently
     holds (a date, a datetime, or None/falsy) -- Jobvite wins whenever it's
     present, regardless of execution_timestamp.
     """

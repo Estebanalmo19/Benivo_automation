@@ -184,7 +184,7 @@ def _evaluate_single(
     # Live authoritative re-check -- the same pP98MxwU-fix safety gate as
     # get_ready_candidates()'s own EXISTS clause and validate_uat_candidate()'s
     # source_still_mobility_in_process check. Never trust the cached
-    # benivo.candidates.workflow_state alone.
+    # candidates.workflow_state alone.
     if get_source_workflow_state(application_eid) != MOBILITY_WORKFLOW_STATE:
         return False, candidate, REASON_JOBVITE_WORKFLOW_NOT_MOBILITY
 

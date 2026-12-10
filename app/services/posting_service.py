@@ -38,7 +38,7 @@ from app.services.gender_service import resolve_gender
 from app.services.home_country_service import resolve_effective_home_country
 from app.services.office_resolution_service import resolve_office
 from app.services.phone_service import normalize_phone_number
-from app.services.population_service import resolve_population_values
+from app.services.population_service import resolve_candidate_population_values
 from app.services.start_date_service import resolve_effective_start_date
 from app.utils.helpers import mask_email
 
@@ -139,7 +139,7 @@ def validate_uat_candidate(
 
     checks["workflow_state_is_mobility_in_process"] = candidate.get("workflow_state") == MOBILITY_WORKFLOW_STATE
     # FINAL POSTING SAFETY GATE, live re-check (confirmed 2026-09-08,
-    # defense in depth): the check above trusts the CACHED benivo.candidates
+    # defense in depth): the check above trusts the CACHED candidates
     # .workflow_state, which this path (unlike the bulk get_ready_candidates()
     # selection) does not otherwise re-verify against the authoritative
     # source at all. A single-candidate UAT override that skips the bulk
@@ -160,9 +160,7 @@ def validate_uat_candidate(
     office = resolve_office(candidate, refdata) if refdata is not None else None
     checks["office_resolved"] = office is not None
 
-    population_name, population_api_value = resolve_population_values(
-        candidate.get("dealer_shuffler"), candidate.get("is_vip")
-    )
+    population_name, population_api_value = resolve_candidate_population_values(candidate)
     checks["population_api_value_confirmed"] = population_api_value is not None
 
     payload = build_benivo_payload(candidate, office, effective_start_date)
@@ -254,7 +252,7 @@ def build_benivo_payload(
     confirmed before it can be added.
 
     If population_api_value is somehow unconfirmed (not reachable today --
-    resolve_population_values() always returns one of the three known
+    resolve_population_values() always returns one of the known
     values), this is None, which _validate_payload() correctly treats as
     invalid -- blocking the create-user call rather than sending a guessed
     value.
@@ -311,7 +309,7 @@ def build_benivo_payload(
     (Jobvite's own not-answered value) is never mapped to Benivo's real
     "Other" value.
     """
-    _, population_api_value = resolve_population_values(candidate.get("dealer_shuffler"), candidate.get("is_vip"))
+    _, population_api_value = resolve_candidate_population_values(candidate)
     effective_home_country, _home_country_source = resolve_effective_home_country(candidate)
 
     payload = {
@@ -360,12 +358,22 @@ def build_case_update_payload(candidate: Dict[str, Any], case_id: Any) -> Dict[s
     safely: an unresolvable country name becomes None here (never a guessed
     code), the same way officeId/policy fail safely elsewhere in this file.
 
-    Only these two data fields are sent (hostJobRole, homeLocation.country).
-    No other Case field has been confirmed -- guessing one risks the same
-    silent-rejection failure mode that "policy": "Basic" caused before
-    "Tier 1" was confirmed. Values are sent as-is (including None when
-    nothing resolves) -- this call is best-effort and never blocks or
-    reverses the create-user result, see post_single_candidate().
+    Only these two data fields are ever sent (hostJobRole,
+    homeLocation.country). No other Case field has been confirmed --
+    guessing one risks the same silent-rejection failure mode that
+    "policy": "Basic" caused before "Tier 1" was confirmed. This call is
+    best-effort and never blocks or reverses the create-user result, see
+    post_single_candidate().
+
+    Case updates are partial: an omitted key leaves Benivo's value
+    untouched, while an explicit null CLEARS it. So each field is included
+    only when it has a real value -- never null or "":
+      - hostJobRole (Mobility, final decision 2026-12): the Jobvite title,
+        whitespace-trimmed, as-is. Benivo creates a new Job Title option for
+        an unseen title (approved by Mobility). Missing/blank -> omitted.
+      - homeLocation: omitted when no ISO code resolves.
+    When neither resolves, "data" is empty and post_single_candidate()
+    skips the PATCH. candidates.job_title keeps the original Jobvite value.
 
     The underlying country resolution (home_country_service.
     resolve_effective_home_country()) is the exact same one
@@ -375,14 +383,26 @@ def build_case_update_payload(candidate: Dict[str, Any], case_id: Any) -> Dict[s
     """
     effective_home_country, _home_country_source = resolve_effective_home_country(candidate)
     home_country_iso2 = resolve_country_iso2(effective_home_country)
+    host_job_role = resolve_host_job_role(candidate.get("job_title"))
 
-    return {
-        "findBy": {"caseId": case_id},
-        "data": {
-            "hostJobRole": candidate.get("job_title"),
-            "homeLocation": {"country": home_country_iso2},
-        },
-    }
+    data: Dict[str, Any] = {}
+    if host_job_role is not None:
+        data["hostJobRole"] = host_job_role
+    if home_country_iso2:
+        data["homeLocation"] = {"country": home_country_iso2}
+
+    return {"findBy": {"caseId": case_id}, "data": data}
+
+
+def resolve_host_job_role(job_title: Any) -> Optional[str]:
+    """Jobvite Job Title for hostJobRole: trimmed, internal whitespace
+    collapsed, case kept. None for missing/blank/non-string -- the caller
+    then omits the key (never null/"")."""
+    if not isinstance(job_title, str):
+        return None
+
+    cleaned = " ".join(job_title.split())
+    return cleaned or None
 
 
 def _format_start_date(start_date: Any) -> Optional[str]:
@@ -633,27 +653,39 @@ def post_single_candidate(
     # build_case_update_post_log_insert()/record_post_result()) but never
     # changes the create-user outcome or the candidate's POSTED status.
     case_payload = build_case_update_payload(candidate, case_id)
-    case_patch_result = benivo_client.update_case(access_token, case_payload)
+    case_update = None
 
-    if not case_patch_result["success"]:
-        logger.error(
-            "Case PATCH failed for application_eid=%s (caseId=%s, http_status_code=%s): %s -- "
-            "create-user already succeeded, candidate status is unaffected.",
+    if not case_payload["data"]:
+        # Nothing resolved to send (no Job Title, no home country ISO): an
+        # empty PATCH is pointless, and nulls would clear Benivo values.
+        # No UPDATE_CASE post_log row is written.
+        logger.warning(
+            "Case PATCH skipped for application_eid=%s (caseId=%s): no Job Title or home country to send.",
             candidate.get("application_eid"),
             case_id,
-            case_patch_result.get("status_code"),
-            case_patch_result.get("error"),
         )
+    else:
+        case_patch_result = benivo_client.update_case(access_token, case_payload)
 
-    case_update = {
-        "attempted": True,
-        "success": case_patch_result["success"],
-        "case_id": case_id,
-        "status_code": case_patch_result.get("status_code"),
-        "request_payload": case_payload,
-        "response_payload": case_patch_result.get("raw_response"),
-        "error_message": case_patch_result.get("error"),
-    }
+        if not case_patch_result["success"]:
+            logger.error(
+                "Case PATCH failed for application_eid=%s (caseId=%s, http_status_code=%s): %s -- "
+                "create-user already succeeded, candidate status is unaffected.",
+                candidate.get("application_eid"),
+                case_id,
+                case_patch_result.get("status_code"),
+                case_patch_result.get("error"),
+            )
+
+        case_update = {
+            "attempted": True,
+            "success": case_patch_result["success"],
+            "case_id": case_id,
+            "status_code": case_patch_result.get("status_code"),
+            "request_payload": case_payload,
+            "response_payload": case_patch_result.get("raw_response"),
+            "error_message": case_patch_result.get("error"),
+        }
 
     # Post-create enrichment (each feature-flagged, default off): attempted
     # independently of the Case PATCH above and of each other, and never
@@ -773,9 +805,7 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
                 candidate.get("start_date"), execution_timestamp
             )
             payload = build_benivo_payload(candidate, office, effective_start_date)
-            population_name, population_api_value = resolve_population_values(
-                candidate.get("dealer_shuffler"), candidate.get("is_vip")
-            )
+            population_name, population_api_value = resolve_candidate_population_values(candidate)
 
             # caseId is only known once create-user actually succeeds (it's
             # the returned assignmentId), so the preview shows the Case
@@ -819,7 +849,7 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
 
 def build_post_log_insert(run_id: str, candidate: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Pure: maps a candidate + posting result to the exact benivo.post_log
+    Pure: maps a candidate + posting result to the exact post_log
     column values. No I/O.
 
     is_vip/policy_name/policy_api_value: post_log's DB columns are still
@@ -845,7 +875,7 @@ def build_post_log_insert(run_id: str, candidate: Dict[str, Any], result: Dict[s
     """
     post_log_status = _post_log_status_from_outcome(result["outcome"])
     is_vip = candidate.get("is_vip")
-    population_name, population_api_value = resolve_population_values(candidate.get("dealer_shuffler"), is_vip)
+    population_name, population_api_value = resolve_candidate_population_values(candidate)
 
     return {
         "run_id": run_id,
@@ -912,7 +942,7 @@ def build_case_update_post_log_insert(run_id: str, candidate: Dict[str, Any], ca
 def build_enrichment_post_log_insert(run_id: str, candidate: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
     """
     Pure: one post-create enrichment attempt (an "enrichment_updates" entry
-    from post_single_candidate()) -> a benivo.post_log row whose action is
+    from post_single_candidate()) -> a post_log row whose action is
     the update's own (UPDATE_CASE_RECRUITER / UPDATE_CASE_AGENCY).
     Same column mapping as build_case_update_post_log_insert(). The stored
     request_payload/response_payload/case id make a FAILED row retryable

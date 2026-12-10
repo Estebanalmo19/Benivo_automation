@@ -11,7 +11,7 @@ posting cycle, closes that gap -- per action, per case:
                                            if complete, send it again
 
 It never calls create-user or the user lookup, never touches
-benivo.candidates (POSTED status is unchanged), and writes only the
+candidates (POSTED status is unchanged), and writes only the
 enrichment's own post_log row (one transaction per attempt, so failures stay
 isolated per case and action). Gates, all required for a real send: the
 action's own feature flag, BENIVO_ENRICHMENT_RETRY_SINCE (cohort boundary),

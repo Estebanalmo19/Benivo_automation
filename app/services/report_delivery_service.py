@@ -10,7 +10,7 @@ concerns: this module owns HTTP delivery only, and never recalculates
 business metrics -- it only forwards the metrics generate_reports() already
 produced.
 
-No row is ever written to benivo.post_log for a delivery attempt --
+No row is ever written to post_log for a delivery attempt --
 post_log is exclusively the Benivo business-operation audit trail
 (CREATE_USER, UPDATE_CASE). Delivery is application/integration telemetry.
 

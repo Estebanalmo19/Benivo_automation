@@ -47,9 +47,13 @@ Confirmed business rule (2026-09-04, second round):
   1. dealer_shuffler holds any real catalog value (i.e. is present and is
      not the field's "n/a"/blank placeholder)
        -> "Game Presenters and Shufflers"
-  2. Otherwise, mobility_vip (is_vip) is True
+  2. Otherwise, Host Country United Arab Emirates + Host City Ras
+     Al-Khaimah + Company ARRISE Live + a confirmed non-Presenter/Shuffler
+     position (Mobility, 2026-12 -- see resolve_population())
+       -> "RAK Operational Staff"
+  3. Otherwise, mobility_vip (is_vip) is True
        -> "Tier 1"
-  3. Otherwise
+  4. Otherwise
        -> "Tier 3"
 
 Do NOT infer this from Jobvite job_title or HiBob hr_work_title -- both
@@ -68,13 +72,15 @@ Population in the Benivo UI. See posting_service.build_benivo_payload()
 for the one place that value is wired into the outbound "policy" field.
 """
 
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from app.models.domain import (
     POPULATION_GAME_PRESENTERS_AND_SHUFFLERS,
+    POPULATION_RAK_OPERATIONAL_STAFF,
     POPULATION_TIER_1,
     POPULATION_TIER_3,
 )
+from app.services.office_resolution_service import normalize_for_lookup, parse_job_location
 
 # The field's own "not applicable" placeholder(s) -- confirmed real value
 # is "n/a" (105 rows); the other spellings are defensive normalization,
@@ -83,9 +89,29 @@ _NOT_A_REAL_CATALOG_VALUE = {"n/a", "na", "none", "not applicable"}
 
 _VALID_POPULATION_VALUES = (
     POPULATION_GAME_PRESENTERS_AND_SHUFFLERS,
+    POPULATION_RAK_OPERATIONAL_STAFF,
     POPULATION_TIER_1,
     POPULATION_TIER_3,
 )
+
+# RAK Operational Staff (Mobility, 2026-12). Host Country/City come from
+# Jobvite application.job.location ("Country, City" -- candidates
+# .location), Company from application.job.company. Exact normalized
+# matches only: "ARRISE" is never treated as "ARRISE Live".
+_RAK_HOST_COUNTRY = "united arab emirates"
+_RAK_HOST_CITY = "ras al-khaimah"
+_RAK_COMPANY = "arrise live"
+
+# Jobvite application.job.categoryName for the Presenter/Shuffler
+# requisition template. The payload carries no template id; validated
+# 2026-12-10 against every Jobvite requisition: dealer__shuffler is present
+# ONLY on this category (266 requisitions) and on no other category, so the
+# category is the structured template equivalent.
+GAME_PRESENTER_SHUFFLER_CATEGORY = "game presenters and shufflers"
+
+POSITION_GAME_PRESENTER_SHUFFLER = "game_presenter_shuffler"
+POSITION_OTHER = "other"
+POSITION_UNKNOWN = "unknown"
 
 
 def is_dealer_shuffler_catalog_value(dealer_shuffler: Optional[str]) -> bool:
@@ -108,10 +134,64 @@ def is_dealer_shuffler_catalog_value(dealer_shuffler: Optional[str]) -> bool:
     return normalized not in _NOT_A_REAL_CATALOG_VALUE
 
 
-def resolve_population(dealer_shuffler: Optional[str], is_vip: Optional[bool]) -> str:
-    """The one centralized Population-resolution rule."""
+def classify_position(dealer_shuffler: Optional[str], job_category: Optional[str]) -> str:
+    """
+    Structured position type, never from job title text:
+      - Presenter/Shuffler: dealer_shuffler holds a catalog value OR the
+        requisition category is the Presenter/Shuffler template category
+        (covers that category's "n/a" rows -- ambiguous, so treated as
+        Presenter/Shuffler rather than as confirmed operational staff).
+      - other: a non-blank, different category and no catalog value.
+      - unknown: category missing -- never assumed to be "other".
+    """
+    category = normalize_for_lookup(job_category)
+
+    if is_dealer_shuffler_catalog_value(dealer_shuffler) or category == GAME_PRESENTER_SHUFFLER_CATEGORY:
+        return POSITION_GAME_PRESENTER_SHUFFLER
+
+    if not category:
+        return POSITION_UNKNOWN
+
+    return POSITION_OTHER
+
+
+def is_rak_operational_staff(
+    location: Optional[str], company: Optional[str], job_category: Optional[str], dealer_shuffler: Optional[str]
+) -> bool:
+    """All four Mobility conditions; any missing/ambiguous input -> False."""
+    host_country, host_city = parse_job_location(location)
+
+    return (
+        normalize_for_lookup(host_country) == _RAK_HOST_COUNTRY
+        and normalize_for_lookup(host_city) == _RAK_HOST_CITY
+        and normalize_for_lookup(company) == _RAK_COMPANY
+        and classify_position(dealer_shuffler, job_category) == POSITION_OTHER
+    )
+
+
+def resolve_population(
+    dealer_shuffler: Optional[str],
+    is_vip: Optional[bool],
+    location: Optional[str] = None,
+    company: Optional[str] = None,
+    job_category: Optional[str] = None,
+) -> str:
+    """
+    The one centralized Population-resolution rule. Precedence:
+      1. dealer_shuffler catalog value          -> Game Presenters and Shufflers
+      2. RAK Operational Staff (all conditions) -> RAK Operational Staff
+         (Mobility: takes precedence over the existing rules whenever all
+         its conditions hold -- including over Tier 1 for a VIP)
+      3. is_vip                                 -> Tier 1
+      4. otherwise                              -> Tier 3
+    Rule 2 can never fire when rule 1 would (it requires a non-Presenter/
+    Shuffler position), so its position relative to rule 1 is immaterial.
+    """
     if is_dealer_shuffler_catalog_value(dealer_shuffler):
         return POPULATION_GAME_PRESENTERS_AND_SHUFFLERS
+
+    if is_rak_operational_staff(location, company, job_category, dealer_shuffler):
+        return POPULATION_RAK_OPERATIONAL_STAFF
 
     if is_vip is True:
         return POPULATION_TIER_1
@@ -130,7 +210,24 @@ def resolve_population_api_value(population_name: str) -> Optional[str]:
     return population_name if population_name in _VALID_POPULATION_VALUES else None
 
 
-def resolve_population_values(dealer_shuffler: Optional[str], is_vip: Optional[bool]) -> Tuple[str, Optional[str]]:
+def resolve_population_values(
+    dealer_shuffler: Optional[str],
+    is_vip: Optional[bool],
+    location: Optional[str] = None,
+    company: Optional[str] = None,
+    job_category: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
     """(population_name, population_api_value) -- population_name is never overwritten by the API-specific label."""
-    population_name = resolve_population(dealer_shuffler, is_vip)
+    population_name = resolve_population(dealer_shuffler, is_vip, location, company, job_category)
     return population_name, resolve_population_api_value(population_name)
+
+
+def resolve_candidate_population_values(candidate: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """resolve_population_values() over the candidate fields candidate_repository selects."""
+    return resolve_population_values(
+        candidate.get("dealer_shuffler"),
+        candidate.get("is_vip"),
+        candidate.get("location"),
+        candidate.get("job_company"),
+        candidate.get("job_category"),
+    )

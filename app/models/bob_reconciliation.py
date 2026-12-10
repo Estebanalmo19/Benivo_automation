@@ -2,7 +2,7 @@
 
 Bob is the desired source for the Benivo Case Start/End Date. Each case is
 compared with the LAST dates this automation successfully SENT to Benivo
-(rebuilt from benivo.post_log) -- the Benivo read endpoint is unreliable and
+(rebuilt from post_log) -- the Benivo read endpoint is unreliable and
 is not used, so manual edits made directly in Benivo are not observed.
 
 Comparison and write execution are separate concepts: `result` says how Bob

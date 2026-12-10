@@ -21,7 +21,7 @@ def test_get_ready_candidates_filters_by_scope_history_when_go_live_at_set():
         candidate_repository.get_ready_candidates(limit=1)
 
     sql, params = cursor.execute.call_args[0]
-    assert "benivo.scope_history" in sql
+    assert "scope_history" in sql
     assert "first_seen_in_scope_at >= %(go_live_at)s" in sql
     assert params["go_live_at"] == "2026-09-01T00:00:00+00:00"
 
@@ -41,7 +41,7 @@ def test_get_ready_candidates_applies_no_go_live_filter_when_unset():
 # FINAL POSTING SAFETY GATE (confirmed 2026-09-08, root-caused from
 # application_eid=pP98MxwU / Babak Guliyev): get_ready_candidates() must
 # re-verify the authoritative Jobvite source at selection time, never trust
-# benivo.candidates.benivo_status/workflow_state alone.
+# candidates.benivo_status/workflow_state alone.
 # ---------------------------------------------------------------------------
 
 def test_get_ready_candidates_requires_live_source_workflow_state_match():
@@ -81,7 +81,7 @@ def test_get_source_workflow_state_reads_live_source_only():
 
     sql, params = cursor.execute.call_args[0]
     assert "jv_arrise_data_schema.jobvite_applications" in sql
-    assert "benivo.candidates" not in sql
+    assert "candidates" not in sql
     assert params == {"application_eid": "pP98MxwU"}
     assert result == "Offer rescinded"
 
@@ -235,7 +235,7 @@ def test_get_historical_batch_candidates_requires_scope_history_join_not_left_jo
         candidate_repository.get_historical_batch_candidates(t0)
 
     sql, _params = cursor.execute.call_args[0]
-    assert "JOIN benivo.scope_history sh ON sh.application_eid = c.application_eid" in sql
+    assert "JOIN scope_history sh ON sh.application_eid = c.application_eid" in sql
     assert "LEFT JOIN" not in sql
 
 
@@ -366,3 +366,15 @@ def test_reporting_fields_includes_agency_name():
 
 def test_full_report_fields_includes_agency_name():
     assert "c.agency_name" in candidate_repository.FULL_REPORT_FIELDS
+
+
+def test_workplace_source_fields_selected_for_posting_and_reporting():
+    # Company/category (Mobility 2026-12 Workplace + RAK Operational Staff)
+    # come from source_payload; host country/city from c.location.
+    from app.repositories import candidate_repository as repo
+
+    assert "->'job'->>'company' AS job_company" in repo.WORKPLACE_SOURCE_FIELDS
+    assert "->'job'->>'categoryName' AS job_category" in repo.WORKPLACE_SOURCE_FIELDS
+    for fields in (repo.READY_CANDIDATE_FIELDS, repo.REPORTING_FIELDS, repo.FULL_REPORT_FIELDS):
+        assert repo.WORKPLACE_SOURCE_FIELDS in fields
+        assert "c.location" in fields

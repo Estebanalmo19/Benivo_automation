@@ -22,11 +22,11 @@ every case:
 
 COUNTRY_NAME_TO_ISO2 covers the exact union of both fields' values observed
 in the candidate population as of the 2026-08-21 audit -- same
-confirmed-only philosophy as office_resolution_service.WORKPLACE_TO_OFFICE_NAME:
+confirmed-only philosophy as office_resolution_service.WORKPLACE_RULES:
 no guessed code is ever sent. A country not yet seen resolves to None
 (fails safely -- see resolve_iso2()) rather than a guessed 2-letter code;
 add it here explicitly once confirmed, the same way a new workplace is
-added to WORKPLACE_TO_OFFICE_NAME.
+added to WORKPLACE_RULES.
 """
 
 import logging

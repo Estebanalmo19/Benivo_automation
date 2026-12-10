@@ -22,7 +22,7 @@ BENIVO_PATCH = "app.clients.benivo_client.requests.patch"
 BENIVO_GET = "app.clients.benivo_client.requests.get"
 EXECUTION_TIMESTAMP = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
 CASE_ID = 1013932
-REFDATA = {"offices": [{"id": "office-1", "officeName": "UAE (Live Casino)"}]}
+REFDATA = {"offices": [{"id": "office-1", "officeName": "UAE, RAK (ARRISE Live)"}]}
 SENT = {"name": "Automation Recruiter Canary", "email": "automation.recruiter.canary.20261124@example.com"}
 SENT_ROLE = {"type": "Recruiter", **SENT}
 OTHER_ROLE = {"type": "MobilityConsultant", "name": "***** *****", "email": "A6CE74C8-0C7F-4996-86C6-2BF9418D185C"}
@@ -62,7 +62,7 @@ def _case(roles, wrapped=False):
 def _candidate():
     return {
         "application_eid": "APP-V", "candidate_eid": "CAND-V", "email": "canary@example.com",
-        "first_name": "Benivo", "last_name": "Integration Canary", "workplace": "UAE", "is_vip": False,
+        "first_name": "Benivo", "last_name": "Integration Canary", "workplace": "UAE", "job_company": "ARRISE Live", "location": "United Arab Emirates, Ras Al-Khaimah", "is_vip": False,
         "start_date": datetime.date(2027, 2, 1), "home_country": "Serbia", "job_title": "Game Presenter",
         "assigned_recruiter_email": SENT["email"],
         "job_recruiters": [{"firstName": "Automation", "lastName": "Recruiter Canary", "userName": SENT["email"]}],
@@ -97,7 +97,7 @@ def _audit_rows(result):
     with patch("app.services.posting_service.transaction", return_value=FakeTransaction()):
         posting.record_post_result(_candidate(), result, run_id="run-1")
 
-    inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO benivo.post_log" in c.args[0]]
+    inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO post_log" in c.args[0]]
     candidate_update = cursor.execute.call_args_list[-1].args[1]
     return {p[4]: p for p in inserts}, candidate_update
 

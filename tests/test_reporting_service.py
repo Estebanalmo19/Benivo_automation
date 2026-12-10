@@ -359,7 +359,6 @@ def test_build_payload_preview_row_case_id_pending_when_not_yet_posted():
     row = reporting._build_payload_preview_row(candidate, _OFFICE, EXECUTION_TIMESTAMP, selected=False, terminal_eids=set())
 
     assert row["case_caseId_available"] == "PENDING_CREATE_USER"
-    assert row["case_hostJobRole"] == "Game Presenter"
     assert row["case_home_country"] == "Serbia"
     assert row["case_home_country_iso"] == "RS"
 
@@ -462,17 +461,36 @@ def test_build_payload_preview_row_missing_home_country_blocks_case_readiness_on
     assert "Case Update missing: homeLocation.country" in row["reason_not_payload_ready"]
 
 
-def test_build_payload_preview_row_missing_job_title_blocks_case_readiness_only():
-    # job_title only feeds the Case PATCH's hostJobRole -- create-user
-    # readiness is unaffected by it.
+def test_build_payload_preview_row_missing_job_title_does_not_block_readiness():
+    # Mobility 2026-12: a missing title is omitted from the Case PATCH -- only
+    # a data-quality flag, affecting neither readiness.
     candidate = _complete_candidate(job_title=None)
     row = reporting._build_payload_preview_row(candidate, _OFFICE, EXECUTION_TIMESTAMP, selected=False, terminal_eids=set())
 
     assert row["missing_job_title"] is True
+    assert row["case_hostJobRole"] is None
     assert row["ready_to_create_user"] is True
-    assert row["ready_to_update_case"] is False
-    assert row["payload_ready"] is False
-    assert row["reason_not_payload_ready"] == "Case Update missing: hostJobRole"
+    assert row["ready_to_update_case"] is True
+    assert row["payload_ready"] is True
+    assert row["reason_not_payload_ready"] == ""
+
+
+def test_build_payload_preview_row_keeps_original_jobvite_title_and_readiness():
+    candidate = _complete_candidate(job_title="Chief Fun Officer")
+    row = reporting._build_payload_preview_row(candidate, _OFFICE, EXECUTION_TIMESTAMP, selected=False, terminal_eids=set())
+
+    assert row["job_title"] == "Chief Fun Officer"  # original Jobvite title preserved for reporting
+    assert row["case_hostJobRole"] == "Chief Fun Officer"  # sent as-is; Benivo creates the option
+    assert row["missing_job_title"] is False
+    assert row["payload_ready"] is True
+
+
+def test_ready_to_post_row_shows_original_jobvite_title_even_when_unresolved():
+    row = reporting._build_ready_to_post_row(
+        _complete_candidate(job_title="Chief Fun Officer"), _OFFICE, EXECUTION_TIMESTAMP, payload_ready=True
+    )
+
+    assert row["Job Title"] == "Chief Fun Officer"
 
 
 def test_build_payload_preview_row_unresolved_office_blocks_create_user_readiness():
@@ -537,7 +555,7 @@ def test_write_summary_sheet_renders_section_header_bold():
 
 # ---------------------------------------------------------------------------
 # _build_posting_results_row() / _group_post_log_rows_by_candidate() --
-# built directly from benivo.post_log rows for a given run_id
+# built directly from post_log rows for a given run_id
 # ---------------------------------------------------------------------------
 
 def test_group_post_log_rows_by_candidate_groups_by_application_eid():
@@ -1395,3 +1413,67 @@ def test_reconciliation_only_report_has_summary_and_bob_sheet_only(tmp_path, mon
     assert summary["Run Id"] == "run-42" and summary["Date PATCH Succeeded"].startswith("1 ")
     header = [c.value for c in wb["Bob Date Reconciliation"][2]]
     assert header == reporting.BOB_RECONCILIATION_COLUMNS
+
+
+# ---------------------------------------------------------------------------
+# Mobility 2026-12: raw Jobvite site preserved next to the resolved Workplace;
+# RAK Operational Staff flows through every report population view.
+# ---------------------------------------------------------------------------
+
+def _rak_ops_candidate(application_eid="RAK-1", **overrides):
+    candidate = _complete_candidate(application_eid, workplace="RAK Live Casino", **overrides)
+    candidate.update(
+        job_company="ARRISE Live", location="United Arab Emirates, Ras Al-Khaimah", job_category="Live casino",
+    )
+    return candidate
+
+
+def test_ready_to_post_row_preserves_raw_site_alongside_resolved_workplace():  # 17
+    office = {"officeId": "id-rak", "officeName": "UAE, RAK (ARRISE Live)", "hostCountry": "UAE"}
+
+    row = reporting._build_ready_to_post_row(_rak_ops_candidate(), office, EXECUTION_TIMESTAMP, payload_ready=True)
+
+    assert row["Workplace"] == "RAK Live Casino"
+    assert row["Resolved Office"] == "UAE, RAK (ARRISE Live)"
+
+
+def test_payload_preview_and_missing_office_rows_preserve_raw_site():  # 17
+    candidate = _rak_ops_candidate()
+
+    preview = reporting._build_payload_preview_row(candidate, None, EXECUTION_TIMESTAMP, selected=False, terminal_eids=set())
+    missing = reporting._build_row(candidate, reporting.MISSING_OFFICE_REASON, EXECUTION_TIMESTAMP)
+
+    assert preview["workplace"] == "RAK Live Casino"
+    assert preview["resolved_office_name"] is None
+    assert missing["workplace"] == "RAK Live Casino"
+
+
+def test_report_rows_show_rak_operational_staff_population():
+    office = {"officeId": "id-rak", "officeName": "UAE, RAK (ARRISE Live)", "hostCountry": "UAE"}
+
+    ready = reporting._build_ready_to_post_row(_rak_ops_candidate(), office, EXECUTION_TIMESTAMP, payload_ready=True)
+    preview = reporting._build_payload_preview_row(_rak_ops_candidate(), office, EXECUTION_TIMESTAMP, selected=False, terminal_eids=set())
+    row = reporting._build_row(_rak_ops_candidate(), "reason", EXECUTION_TIMESTAMP)
+
+    assert ready["Benivo Population"] == "RAK Operational Staff"
+    assert preview["population_name"] == "RAK Operational Staff"
+    assert row["population_name"] == "RAK Operational Staff"
+
+
+def test_generate_reports_population_distribution_counts_rak_operational_staff(tmp_path, monkeypatch):
+    population = [
+        _rak_ops_candidate("RAK-1", benivo_status="READY_TO_POST"),
+        _candidate("TIER3-1", is_vip=False, benivo_status="READY_TO_POST"),
+    ]
+    _patch_common(monkeypatch, tmp_path, population)
+
+    report_path, metrics = reporting.generate_reports(selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1")
+
+    wb = load_workbook(report_path)
+    rows = {row[0].value: row[1].value for row in wb["Executive Summary"].iter_rows(min_row=2) if row[0].value}
+
+    assert rows["RAK Operational Staff"] == "1 (50.0%)"
+    assert rows["Tier 3"] == "1 (50.0%)"
+    assert metrics["population_rak_operational_staff"] == 1
+
+

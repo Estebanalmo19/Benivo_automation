@@ -374,7 +374,7 @@ def _at(days):
 
 
 def _create_row(start="2026-11-23", eid="A", posted_at=T0, status=SUCCESS):
-    # The real CREATE_USER request_payload key set (benivo.post_log, 2026-10-23).
+    # The real CREATE_USER request_payload key set (post_log, 2026-10-23).
     payload = {
         "firstName": "Jane", "lastName": "Doe", "email": "jane@x.com", "policy": "Tier 1", "officeId": 7,
         "officeName": "Bucharest", "startDateOfAssignment": start, "homeCountry": "Romania", "phoneNumber": "+40700000000",

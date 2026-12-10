@@ -28,7 +28,7 @@ def test_upsert_sql_refreshes_is_vip_from_mobility_vip_on_conflict():
     assert "mobility_vip" in sql
     assert "is_vip = EXCLUDED.is_vip" in sql.split("DO UPDATE SET")[1]
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "is_vip" in insert_columns
 
 
@@ -50,7 +50,7 @@ def test_upsert_sql_defaults_is_vip_false_when_mobility_vip_absent_or_no():
 
 def test_upsert_sql_inserts_start_date_and_workplace():
     sql = synchronization_service._UPSERT_SQL
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
 
     assert "start_date" in insert_columns
     assert "workplace" in insert_columns
@@ -62,7 +62,7 @@ def test_upsert_sql_syncs_home_country_from_candidate_home_country_custom_field(
     assert "candidate_home_country" in sql
     assert "home_country = EXCLUDED.home_country" in sql
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "home_country" in insert_columns
 
 
@@ -76,7 +76,7 @@ def test_upsert_sql_syncs_current_country_from_country_name():
     assert "countryName" in sql
     assert "current_country = EXCLUDED.current_country" in sql
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "current_country" in insert_columns
 
 
@@ -93,7 +93,7 @@ def test_mark_out_of_scope_is_an_update_not_a_delete():
     # Confirmed 2026-09-08: candidates leaving scope must be preserved
     # (workflow_state refreshed, benivo_status transitioned), never deleted.
     sql = synchronization_service._MARK_OUT_OF_SCOPE_SQL
-    assert sql.strip().upper().startswith("UPDATE BENIVO.CANDIDATES")
+    assert sql.strip().upper().startswith("UPDATE CANDIDATES")
     assert "DELETE" not in sql.upper()
 
 
@@ -121,7 +121,7 @@ def test_mark_out_of_scope_never_touches_posted_candidates():
 
 
 def test_scope_history_upsert_uses_same_eligibility_filter_as_upsert():
-    # Go-live gating depends on scope_history and benivo.candidates always
+    # Go-live gating depends on scope_history and candidates always
     # agreeing on who's "in scope" -- see candidate_repository.
     # get_ready_candidates() and migrations/0008.
     upsert_sql = synchronization_service._UPSERT_SQL
@@ -138,7 +138,7 @@ def test_scope_history_upsert_never_overwrites_first_seen_on_conflict():
     # re-entering scope -- it must never be touched once set.
     sql = synchronization_service._SCOPE_HISTORY_UPSERT_SQL
     assert "ON CONFLICT (application_eid) DO NOTHING" in sql
-    assert "INSERT INTO benivo.scope_history" in sql
+    assert "INSERT INTO scope_history" in sql
 
 
 def test_sync_candidates_writes_scope_history_before_marking_out_of_scope():
@@ -170,7 +170,7 @@ def test_sync_candidates_writes_scope_history_before_marking_out_of_scope():
 
 def test_sync_candidates_returns_marked_no_longer_eligible_not_removed():
     # Confirmed 2026-09-08: the "removed" metric key no longer exists --
-    # nothing is deleted from benivo.candidates anymore.
+    # nothing is deleted from candidates anymore.
     mock_cursor = MagicMock()
     mock_cursor.rowcount = 5
 
@@ -200,7 +200,7 @@ def test_sync_candidates_returns_marked_no_longer_eligible_not_removed():
 def test_upsert_sql_inserts_and_refreshes_agency_name():
     sql = synchronization_service._UPSERT_SQL
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "agency_name" in insert_columns
     assert "agency_name = EXCLUDED.agency_name" in sql.split("DO UPDATE SET")[1]
 
@@ -251,7 +251,7 @@ def test_upsert_sql_agency_name_blank_source_becomes_null_not_empty_string():
 def test_upsert_sql_inserts_and_refreshes_gender():
     sql = synchronization_service._UPSERT_SQL
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "gender" in insert_columns
     assert "gender = EXCLUDED.gender" in sql.split("DO UPDATE SET")[1]
 
@@ -294,7 +294,7 @@ def test_phone_source_selection_still_refreshed_on_conflict():
     sql = synchronization_service._UPSERT_SQL
     assert "phone_number = EXCLUDED.phone_number" in sql.split("DO UPDATE SET")[1]
 
-    insert_columns = sql.split("INSERT INTO benivo.candidates (")[1].split(")")[0]
+    insert_columns = sql.split("INSERT INTO candidates (")[1].split(")")[0]
     assert "phone_number" in insert_columns
 
 

@@ -1,3 +1,5 @@
+import pytest
+
 from app.services import population_service
 
 
@@ -163,3 +165,106 @@ def test_resolve_population_values_tier_3():
     population_name, population_api_value = population_service.resolve_population_values(None, is_vip=False)
     assert population_name == "Tier 3"
     assert population_api_value == "Tier 3"
+
+
+# ---------------------------------------------------------------------------
+# RAK Operational Staff (Mobility 2026-12): UAE + Ras Al-Khaimah + ARRISE
+# Live + confirmed non-Presenter/Shuffler position (application.job.
+# categoryName / dealer__shuffler -- never job title text).
+# ---------------------------------------------------------------------------
+
+RAK = "United Arab Emirates, Ras Al-Khaimah"
+DUBAI = "United Arab Emirates, Dubai"
+GP_CATEGORY = "Game presenters and shufflers"
+
+
+def _population(dealer_shuffler=None, is_vip=False, location=RAK, company="ARRISE Live", category="Live casino"):
+    return population_service.resolve_population(dealer_shuffler, is_vip, location, company, category)
+
+
+def test_rak_arrise_live_non_presenter_is_rak_operational_staff():  # 1
+    assert _population() == "RAK Operational Staff"
+
+
+def test_rak_arrise_live_game_presenter_keeps_existing_population():  # 2
+    assert _population(dealer_shuffler="Presenter", category=GP_CATEGORY) == "Game Presenters and Shufflers"
+
+
+def test_rak_arrise_live_shuffler_keeps_existing_population():  # 3
+    assert _population(dealer_shuffler="Shuffler", category=GP_CATEGORY) == "Game Presenters and Shufflers"
+
+
+def test_rak_arrise_non_presenter_keeps_existing_population():  # 4
+    assert _population(company="ARRISE") == "Tier 3"
+    assert _population(company="ARRISE", is_vip=True) == "Tier 1"
+
+
+def test_dubai_arrise_live_non_presenter_keeps_existing_population():  # 5
+    assert _population(location=DUBAI) == "Tier 3"
+
+
+@pytest.mark.parametrize("location", ["Serbia, Belgrade", "Romania, Bucharest", "Colombia, Bogota"])
+def test_non_uae_candidates_keep_existing_population(location):  # 6
+    assert _population(location=location) == "Tier 3"
+    assert _population(location=location, is_vip=True) == "Tier 1"
+    assert _population(location=location, dealer_shuffler="Dealer", category=GP_CATEGORY) == "Game Presenters and Shufflers"
+
+
+@pytest.mark.parametrize("dealer_shuffler, category", [
+    (None, None),           # no category at all -> unknown, not "other"
+    (None, ""),
+    (None, "   "),
+    ("n/a", GP_CATEGORY),   # Presenter/Shuffler template with n/a selector -> ambiguous
+    (None, GP_CATEGORY),
+])
+def test_missing_or_ambiguous_position_does_not_trigger_rak(dealer_shuffler, category):  # 7
+    assert _population(dealer_shuffler=dealer_shuffler, category=category) == "Tier 3"
+    assert _population(dealer_shuffler=dealer_shuffler, category=category, is_vip=True) == "Tier 1"
+
+
+def test_rak_operational_staff_api_value_resolves_exactly():  # 8
+    assert population_service.resolve_population_values(None, False, RAK, "ARRISE Live", "Live casino") == (
+        "RAK Operational Staff",
+        "RAK Operational Staff",
+    )
+    assert population_service.resolve_population_api_value("RAK Operational Staff") == "RAK Operational Staff"
+
+
+def test_rak_operational_staff_takes_precedence_over_tier_1():
+    assert _population(is_vip=True) == "RAK Operational Staff"
+
+
+@pytest.mark.parametrize("location, company", [
+    ("united arab emirates,  ras al-khaimah ", " arrise live "),
+    ("UNITED ARAB EMIRATES, RAS AL-KHAIMAH", "ARRISE LIVE"),
+])
+def test_rak_rule_is_case_and_whitespace_insensitive(location, company):
+    assert _population(location=location, company=company) == "RAK Operational Staff"
+
+
+@pytest.mark.parametrize("company", [None, "", "ARRISE Live Ltd", "Pragmatic Play"])
+def test_rak_rule_requires_exact_company(company):
+    assert _population(company=company) == "Tier 3"
+
+
+@pytest.mark.parametrize("location", [None, "", "United Arab Emirates", "Ras Al-Khaimah", "United Arab Emirates, remote"])
+def test_rak_rule_requires_country_and_city(location):
+    assert _population(location=location) == "Tier 3"
+
+
+def test_classify_position():
+    assert population_service.classify_position("Presenter", "Live casino") == population_service.POSITION_GAME_PRESENTER_SHUFFLER
+    assert population_service.classify_position(None, " game presenters and SHUFFLERS ") == population_service.POSITION_GAME_PRESENTER_SHUFFLER
+    assert population_service.classify_position(None, "Facilities") == population_service.POSITION_OTHER
+    assert population_service.classify_position("n/a", "Facilities") == population_service.POSITION_OTHER
+    assert population_service.classify_position(None, None) == population_service.POSITION_UNKNOWN
+
+
+def test_resolve_candidate_population_values_reads_repository_fields():
+    candidate = {"dealer_shuffler": None, "is_vip": False, "location": RAK, "job_company": "ARRISE Live", "job_category": "Operations"}
+    assert population_service.resolve_candidate_population_values(candidate) == ("RAK Operational Staff", "RAK Operational Staff")
+
+
+def test_two_argument_callers_keep_existing_behaviour():
+    assert population_service.resolve_population_values(None, True) == ("Tier 1", "Tier 1")
+    assert population_service.resolve_population_values(None, False) == ("Tier 3", "Tier 3")

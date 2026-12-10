@@ -1,4 +1,4 @@
-"""Read/write access to benivo.post_log -- the permanent, append-only audit trail."""
+"""Read/write access to post_log -- the permanent, append-only audit trail."""
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
@@ -20,7 +20,7 @@ def get_terminal_post_log_application_eids() -> Set[str]:
     """
     query = """
         SELECT DISTINCT application_eid
-        FROM benivo.post_log
+        FROM post_log
         WHERE action = %(action)s
           AND status = ANY(%(terminal_statuses)s)
     """
@@ -46,7 +46,7 @@ def get_post_log_rows_for_run(run_id: str) -> List[Dict[str, Any]]:
     query = """
         SELECT application_eid, candidate_eid, email, action, status,
                benivo_user_id, benivo_assignment_id, error_message, posted_at
-        FROM benivo.post_log
+        FROM post_log
         WHERE run_id = %(run_id)s
           AND action = ANY(%(actions)s)
         ORDER BY application_eid, posted_at
@@ -80,28 +80,28 @@ def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_a
                c.candidate_eid, c.email, c.is_vip, c.agency_name,
                {RECRUITER_SOURCE_FIELDS},
                (
-                   SELECT COUNT(*) FROM benivo.post_log f
+                   SELECT COUNT(*) FROM post_log f
                    WHERE f.application_eid = cu.application_eid
                      AND f.action = %(action)s AND f.status = 'FAILED'
                ) AS failed_attempts
-        FROM benivo.post_log cu
-        JOIN benivo.candidates c ON c.application_eid = cu.application_eid
+        FROM post_log cu
+        JOIN candidates c ON c.application_eid = cu.application_eid
         WHERE cu.action = %(create_action)s
           AND cu.status = 'SUCCESS'
           AND cu.benivo_assignment_id IS NOT NULL
           AND cu.posted_at >= %(since)s
           AND NOT EXISTS (
-              SELECT 1 FROM benivo.post_log s
+              SELECT 1 FROM post_log s
               WHERE s.application_eid = cu.application_eid
                 AND s.action = %(action)s AND s.status = 'SUCCESS'
           )
           AND NOT EXISTS (
-              SELECT 1 FROM benivo.post_log r
+              SELECT 1 FROM post_log r
               WHERE r.application_eid = cu.application_eid
                 AND r.action = %(action)s AND r.run_id = %(run_id)s
           )
           AND (
-              SELECT COUNT(*) FROM benivo.post_log f
+              SELECT COUNT(*) FROM post_log f
               WHERE f.application_eid = cu.application_eid
                 AND f.action = %(action)s AND f.status = 'FAILED'
           ) < %(max_attempts)s
@@ -142,14 +142,14 @@ def insert_post_log_row(cur, row: Dict[str, Any]) -> None:
     write and its candidate status update must never partially succeed).
 
     REQUIRES migrations/0009_add_http_status_code_to_post_log.sql to be
-    applied first -- this INSERT references benivo.post_log.http_status_code,
+    applied first -- this INSERT references post_log.http_status_code,
     which does not exist until that migration runs. Do not deploy this
     version of the function before that migration is applied, or every
     post_log write (CREATE_USER and UPDATE_CASE alike) will fail.
     """
     cur.execute(
         """
-        INSERT INTO benivo.post_log (
+        INSERT INTO post_log (
             run_id, application_eid, candidate_eid, email, action, status,
             is_vip, policy_name, policy_api_value,
             benivo_user_id, benivo_assignment_id, benivo_profile_url,

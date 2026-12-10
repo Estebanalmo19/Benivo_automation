@@ -1,0 +1,140 @@
+# UAT / Production schema isolation
+
+UAT and Production share one PostgreSQL database (the sync and HiBob steps
+join `jv_arrise_data_schema` and `hibob_etl` directly) but never share
+automation state:
+
+| Environment | `DB_SCHEMA`   | Tables                                                        |
+|-------------|---------------|---------------------------------------------------------------|
+| UAT         | `benivo`      | candidates, post_log, scope_history, _schema_migrations       |
+| Production  | `benivo_prod` | same structure, own sequences, own data                        |
+
+## How it works
+
+- `DB_SCHEMA` (default `benivo`) is allowlisted in `app/config.py`.
+- `database_client.get_connection()` sets `search_path` to **only** that
+  schema. Application SQL is unqualified; `jv_arrise_data_schema` and
+  `hibob_etl` stay explicitly qualified.
+- `app.main` and `scripts/migrate.py` check `current_schema()` at startup.
+  It is NULL when the schema does not exist, so a missing `benivo_prod`
+  stops the run before any sync or post.
+- Migrations 0001–0011 hardcode `benivo.` and are kept as the historical
+  record of the UAT schema. `migrate.py` refuses to apply any file containing
+  `benivo.` to another schema. New migrations (0012+) must be unqualified.
+- Benivo endpoints and `DB_SCHEMA` are cross-checked (`config.validate_environment_isolation`)
+  at startup and before every Benivo token request: UAT hosts only with
+  `benivo`, Production hosts only with `benivo_prod`, no mixing, and only
+  allowlisted hosts. Production hosts are not yet verified, so the
+  Production allowlist (`BENIVO_ENVIRONMENT_HOSTS` in `app/config.py`) is
+  empty and every Production URL fails until Benivo confirms the hosts.
+
+## Provisioning artifacts (`migrations/baseline/`, not run by `migrate.py`)
+
+| File | Purpose | Writes? |
+|------|---------|---------|
+| `benivo_prod_baseline.sql` | Schema, tables, new sequences (start 1, owned by their columns), constraints, indexes, trigger function, trigger; records 0001–0011 in `benivo_prod._schema_migrations` without executing them. One transaction, `ON_ERROR_STOP`; fails and rolls back if the schema exists. | DDL |
+| `verify_benivo_prod.sql` | Structural diff `benivo` vs `benivo_prod`, independence checks, migration/empty-data summary. Read-only transaction. | None |
+| `fingerprint_benivo.sql` | Row counts + content hashes + sequence positions + structure hash of `benivo` (hashes only, no row contents). Read-only. | None |
+| `benivo_prod_copy_scope_history.sql` | Copies `scope_history` only. **Run only at the actual cutover**, so candidates entering scope until go-live are included. | Data |
+
+`benivo_prod_baseline.sql` is generated read-only from the catalog:
+`python scripts/generate_schema_baseline.py`. Regenerate it if any migration
+is applied to `benivo` before provisioning (`tests/test_schema_baseline.py`
+fails if a benivo-qualified migration is not recorded in it).
+
+## Phase 2 — provisioning `benivo_prod` (Ubuntu VM, explicit approval)
+
+Creates the empty `benivo_prod` schema only. No data is copied;
+`candidates`, `post_log` and `scope_history` stay empty. Nothing switches to
+Production: no `.env`, credential or flag changes.
+
+The VM's working tree stays on `master` (the running UAT automation). The
+files are read from the feature branch with `git show`, never checked out.
+psql/pg_dump prompt for the password (or use `~/.pgpass`); never export it.
+
+```bash
+# --- 0. Session setup (no secrets) ------------------------------------------
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER="<DB_USER>" PGDATABASE="<DB_NAME>"   # same values as the VM .env
+REPO=~/Benivo                                   # adjust to the VM checkout path
+BRANCH=origin/feature/benivo-production-readiness
+WORK=~/benivo_prod_provisioning_$(date +%Y%m%d_%H%M%S)
+mkdir -p "$WORK" && chmod 700 "$WORK"
+git -C "$REPO" fetch origin feature/benivo-production-readiness
+for f in benivo_prod_baseline.sql verify_benivo_prod.sql fingerprint_benivo.sql; do
+  git -C "$REPO" show "$BRANCH:migrations/baseline/$f" > "$WORK/$f"
+done
+sha256sum "$WORK"/*.sql
+pg_dump --version; psql -X -At -c "select version()"   # pg_dump must be >= server (16.x)
+psql -X -At -c "select count(*) from pg_namespace where nspname='benivo_prod'"   # expect 0
+
+# --- 1. Pause UAT automation (whichever scheduler is in use) ----------------
+sudo systemctl stop benivo-automation.timer      # or comment out the cron line
+systemctl is-active benivo-automation.service    # repeat until "inactive"
+
+# --- 2. Back up the benivo schema --------------------------------------------
+pg_dump --schema=benivo --format=custom --no-owner --no-privileges -f "$WORK/benivo_backup.dump"
+pg_dump --schema=benivo --schema-only --no-owner --no-privileges -f "$WORK/benivo_schema_before.sql"
+pg_restore --list "$WORK/benivo_backup.dump" | grep -c "TABLE DATA"   # expect 4
+chmod 600 "$WORK"/*                               # the dump contains candidate data: keep on the VM only
+psql -X -At -f "$WORK/fingerprint_benivo.sql" > "$WORK/benivo_fingerprint_before.txt"
+
+# --- 3. (Recommended) rehearsal on a disposable cluster ---------------------
+# Throwaway cluster on port 5499, structure + migration history only (no
+# candidate data). Validates the real SQL, including the "already exists" failure.
+sudo pg_createcluster 16 provtest --port 5499 --start
+sudo -u postgres createdb -p 5499 provtest
+P="sudo -u postgres psql -X -p 5499 -d provtest -v ON_ERROR_STOP=1"
+$P < "$WORK/benivo_schema_before.sql"
+pg_restore --data-only --schema=benivo --table=_schema_migrations -f - "$WORK/benivo_backup.dump" | $P
+$P < "$WORK/benivo_prod_baseline.sql"                   # expect ... COMMIT
+$P < "$WORK/benivo_prod_baseline.sql"; echo "exit=$?"   # expect ERROR schema "benivo_prod" already exists, exit=3
+$P < "$WORK/verify_benivo_prod.sql"                     # sections 1-3: 0 rows; summary 11/11, 0 data rows
+sudo pg_dropcluster 16 provtest --stop
+
+# --- 4. Provision benivo_prod (operational) -----------------------------------
+psql -X -v ON_ERROR_STOP=1 -f "$WORK/benivo_prod_baseline.sql" 2>&1 | tee "$WORK/provision.log"
+#   expect: BEGIN, CREATE SCHEMA, CREATE SEQUENCE x2, CREATE TABLE x4, ALTER ..., CREATE INDEX x2,
+#           CREATE FUNCTION, CREATE TRIGGER, INSERT 0 11, COMMIT -- and no ERROR
+
+# --- 5. Verify benivo_prod ------------------------------------------------------
+psql -X -f "$WORK/verify_benivo_prod.sql" 2>&1 | tee "$WORK/verify.txt"
+#   sections 1-3: "(0 rows)" each
+#   summary: uat_migrations=11 prod_migrations=11 migrations_missing_in_prod=0
+#            prod_candidates=0 prod_post_log=0 prod_scope_history=0
+#            prod_candidates_seq=1 prod_candidates_seq_used=f
+psql -X -c '\dt benivo_prod.*' -c '\ds benivo_prod.*' -c '\di benivo_prod.*' \
+        -c '\d benivo_prod.scope_history' -c 'select filename from benivo_prod._schema_migrations order by 1'
+#   expect 4 tables, 2 sequences (benivo_prod.*_id_seq), 7 indexes, trigger
+#   trg_scope_history_first_seen_immutable -> benivo_prod.reject_scope_history_first_seen_update()
+
+# --- 6. Confirm benivo is unchanged ---------------------------------------------
+psql -X -At -f "$WORK/fingerprint_benivo.sql" > "$WORK/benivo_fingerprint_after.txt"
+diff "$WORK/benivo_fingerprint_before.txt" "$WORK/benivo_fingerprint_after.txt" && echo "benivo data UNCHANGED"
+pg_dump --schema=benivo --schema-only --no-owner --no-privileges -f "$WORK/benivo_schema_after.sql"
+diff "$WORK/benivo_schema_before.sql" "$WORK/benivo_schema_after.sql" && echo "benivo structure UNCHANGED"
+
+# --- 7. Resume UAT automation ---------------------------------------------------
+sudo systemctl start benivo-automation.timer     # or restore the cron line
+```
+
+The running UAT code (master) schema-qualifies `benivo.` and is unaffected
+by the new schema. Rollback, if needed and approved:
+`psql -X -c 'DROP SCHEMA benivo_prod CASCADE'` (touches only `benivo_prod`).
+
+## Cutover procedure (later; each DB step needs explicit approval)
+
+1. Pause UAT automation, then run
+   `psql -X -v ON_ERROR_STOP=1 -f migrations/baseline/benivo_prod_copy_scope_history.sql`
+   (fetched with `git show` as above). **Without it, every in-scope
+   candidate looks new relative to `BENIVO_GO_LIVE_AT` and the whole backlog
+   is auto-posted.** `candidates` and `post_log` stay empty.
+2. Add the Benivo-confirmed Production hosts to
+   `BENIVO_ENVIRONMENT_HOSTS[ENV_PRODUCTION]` (reviewed code change).
+3. Separate Production `.env`: `DB_SCHEMA=benivo_prod`, Production Benivo
+   URLs and credentials, its own report webhook, `BENIVO_GO_LIVE_AT` /
+   `BENIVO_ENRICHMENT_RETRY_SINCE` / `HIBOB_RECONCILIATION_GO_LIVE_AT` at the
+   cutover time, Agency flag off, `BENIVO_DRY_RUN=true`.
+4. `python scripts/migrate.py --check` (prints `Database schema: benivo_prod`,
+   0 pending), then dry-run `python -m app.main run` and review the report.
+5. Validate the Production office IDs and policies from Production RefData
+   before setting `BENIVO_DRY_RUN=false`.

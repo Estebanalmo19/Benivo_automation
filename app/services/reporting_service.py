@@ -2,8 +2,8 @@
 
 Each generated workbook represents ONLY the current execution -- candidates
 currently ready, what actually happened this run (pulled live from
-benivo.post_log by run_id, never from an in-memory result list), and current
-data-quality gaps. benivo.post_log is the durable historical source of
+post_log by run_id, never from an in-memory result list), and current
+data-quality gaps. post_log is the durable historical source of
 truth; this report is a point-in-time snapshot for people without direct
 database access, not a history store. Anyone wanting trends across many runs
 should query Postgres directly, not diff old Excel files.
@@ -40,7 +40,7 @@ from app.services.home_country_service import (
     resolve_effective_home_country,
 )
 from app.services.office_resolution_service import resolve_office
-from app.services.population_service import resolve_population_values
+from app.services.population_service import resolve_candidate_population_values
 from app.services.start_date_service import resolve_effective_start_date
 
 logger = logging.getLogger(__name__)
@@ -171,7 +171,7 @@ _THIN_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=
 # "Bob Date Reconciliation" sheet (see bob_reconciliation_service.py).
 # Masked email + application_eid only -- no candidate or HiBob names.
 # last_sent_* are the dates THIS automation last successfully sent (rebuilt
-# from benivo.post_log), NOT a live Benivo read. "result" is the comparison
+# from post_log), NOT a live Benivo read. "result" is the comparison
 # (*_UPDATE_REQUIRED = Bob differs); "write_status" is what happened about
 # it (DISABLED / DRY_RUN / NOT_ALLOWLISTED = would have sent patch_fields,
 # write_attempted=False; SUCCESS / FAILED / AUDIT_FAILED = a real PATCH).
@@ -348,7 +348,7 @@ PAYLOAD_PREVIEW_COLUMNS = [
     "reason_not_payload_ready",
 ]
 
-# "Posting Results" is built directly from benivo.post_log (see
+# "Posting Results" is built directly from post_log (see
 # post_log_repository.get_post_log_rows_for_run()), never from an in-memory
 # result list -- it can never diverge from what was actually persisted.
 POSTING_RESULTS_COLUMNS = [
@@ -663,7 +663,7 @@ def _build_row(
         "benivo_status": candidate.get("benivo_status"),
         "is_vip": candidate.get("is_vip"),
         "dealer_shuffler": candidate.get("dealer_shuffler"),
-        "population_name": resolve_population_values(candidate.get("dealer_shuffler"), candidate.get("is_vip"))[0],
+        "population_name": resolve_candidate_population_values(candidate)[0],
         "mobility_support": candidate.get("mobility_support"),
         "scope_eligibility": _resolve_scope_display(candidate)[0],
         "reason": reason,
@@ -716,7 +716,7 @@ def _go_live_category(
       1. Already Posted: benivo_status == POSTED, regardless of timing --
          once posted, go-live timing no longer matters operationally.
       2. Pre-Go-Live Backlog: go_live_at isn't configured yet, OR this
-         application_eid has no benivo.scope_history row at all, OR its
+         application_eid has no scope_history row at all, OR its
          first_seen_in_scope_at is before go_live_at. The "no row at all"
          case is a conservative default -- see
          candidate_repository.get_ready_candidates(), which applies the
@@ -771,7 +771,7 @@ def _build_ready_to_post_row(
     given candidate is actually ready.
     """
     effective_start_date, start_date_source = resolve_effective_start_date(candidate.get("start_date"), execution_timestamp)
-    _population_name, population_api_value = resolve_population_values(candidate.get("dealer_shuffler"), candidate.get("is_vip"))
+    _population_name, population_api_value = resolve_candidate_population_values(candidate)
     effective_home_country, home_country_source = resolve_effective_home_country(candidate)
 
     return {
@@ -856,7 +856,7 @@ def _build_payload_preview_row(
     case_data = case_payload.get("data") or {}
     case_home_country_iso = (case_data.get("homeLocation") or {}).get("country")
 
-    population_name, population_api_value = resolve_population_values(candidate.get("dealer_shuffler"), candidate.get("is_vip"))
+    population_name, population_api_value = resolve_candidate_population_values(candidate)
     scope_eligibility, scope_exclusion_reason = _resolve_scope_display(candidate)
     # Same resolution build_case_update_payload() feeds into
     # country_code_service.resolve_iso2() -- shown here separately (pre-ISO
@@ -871,9 +871,10 @@ def _build_payload_preview_row(
     missing_create_fields = [field for field in CREATE_USER_REQUIRED_FOR_READINESS if not create_payload.get(field)]
     ready_to_create_user = not missing_create_fields
 
+    # hostJobRole is optional (Mobility 2026-12): a missing/blank Job Title
+    # is simply omitted from the Case PATCH, so it never blocks payload
+    # readiness; missing_job_title below is a data-quality flag only.
     missing_case_fields = []
-    if not case_data.get("hostJobRole"):
-        missing_case_fields.append("hostJobRole")
     if not case_home_country_iso:
         missing_case_fields.append("homeLocation.country")
     ready_to_update_case = not missing_case_fields
@@ -1230,7 +1231,7 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "Statuses",
             "READY_TO_POST: everything needed is confirmed, awaiting posting. POSTED: successfully created in "
             "Benivo. POST_FAILED: a posting attempt failed and will be retried automatically. "
-            "PENDING_OFFICE_MAPPING: the workplace has no confirmed Benivo office yet. NEEDS_RECRUITER_REVIEW: "
+            "PENDING_OFFICE_MAPPING: the Jobvite company/location/site combination has no confirmed Benivo workplace, or that workplace is not yet available in Benivo. NEEDS_RECRUITER_REVIEW: "
             "relocation has not been confirmed \"Yes\". EXCLUDED_MOBILITY_SUPPORT: the candidate does not have a "
             "qualifying Mobility Support selection -- see \"Benivo Scope\" below. NO_LONGER_ELIGIBLE: the "
             "candidate's Jobvite status has moved on and they are no longer eligible for posting -- see "
@@ -1359,7 +1360,7 @@ def generate_reports(
     """
     bob_reconciliation is the HiBob date-reconciliation step's in-memory
     outcome for THIS execution (only "app.main run" produces one). Its real
-    Case PATCHes are audited in benivo.post_log as UPDATE_BOB_DATES, which
+    Case PATCHes are audited in post_log as UPDATE_BOB_DATES, which
     the Posting Results sheet deliberately excludes. None/DISABLED adds only
     a one-line Executive Summary status and no sheet, so every existing
     sheet is unchanged.
@@ -1379,7 +1380,7 @@ def generate_reports(
     app/services/report_delivery_service.py and app/main.py's single
     orchestration boundary for that.
 
-    run_id identifies this execution's rows in benivo.post_log -- the
+    run_id identifies this execution's rows in post_log -- the
     "Posting Results" sheet is queried directly from there (see
     post_log_repository.get_post_log_rows_for_run()), never from an
     in-memory result list, so it can never diverge from what was actually
@@ -1447,7 +1448,7 @@ def generate_reports(
 
     # Sheet placement reads the already-persisted benivo_status directly.
     # classification_service is the single place that decides READY_TO_POST
-    # vs PENDING_OFFICE_MAPPING (via the same static WORKPLACE_TO_OFFICE_NAME
+    # vs PENDING_OFFICE_MAPPING (via the same WORKPLACE_RULES + refdata office
     # mapping) -- this report displays that decision, it does not re-derive it.
     ready_to_post_population = [c for c in mobility_candidates if c.get("benivo_status") == "READY_TO_POST"]
     pending_office_mapping_population = [c for c in mobility_candidates if c.get("benivo_status") == "PENDING_OFFICE_MAPPING"]
@@ -1555,24 +1556,18 @@ def generate_reports(
     # Source Distribution above (relocation_yes, not just READY_TO_POST) so
     # both "distribution" sections in the Executive Summary answer the same
     # question: "of everyone we could potentially post, how do they break
-    # down". Resolution goes through population_service.resolve_population_values()
+    # down". Resolution goes through population_service.resolve_candidate_population_values()
     # -- the one centralized place -- never re-derived here. Replaces the
     # retired Mobility VIP / Policy Tier (Tier 1/Tier 2, is_vip-only)
     # distribution -- see population_service.py for why that mapping was
     # conceptually wrong (it treated Population as if it were Policy).
-    population_tier_1_count = sum(
-        1 for c in relocation_yes if resolve_population_values(c.get("dealer_shuffler"), c.get("is_vip"))[1] == "Tier 1"
-    )
-    population_tier_3_count = sum(
-        1 for c in relocation_yes if resolve_population_values(c.get("dealer_shuffler"), c.get("is_vip"))[1] == "Tier 3"
-    )
-    population_game_presenters_and_shufflers_count = sum(
-        1
-        for c in relocation_yes
-        if resolve_population_values(c.get("dealer_shuffler"), c.get("is_vip"))[1] == "Game Presenters and Shufflers"
-    )
+    relocation_yes_populations = [resolve_candidate_population_values(c)[1] for c in relocation_yes]
+    population_tier_1_count = relocation_yes_populations.count("Tier 1")
+    population_tier_3_count = relocation_yes_populations.count("Tier 3")
+    population_game_presenters_and_shufflers_count = relocation_yes_populations.count("Game Presenters and Shufflers")
+    population_rak_operational_staff_count = relocation_yes_populations.count("RAK Operational Staff")
 
-    # Posting Results: queried directly from benivo.post_log by run_id --
+    # Posting Results: queried directly from post_log by run_id --
     # never from an in-memory result list. Empty for a dry run (nothing was
     # ever written under this run_id).
     # The query already returns only POSTING_RESULT_ACTIONS; re-filtered here so
@@ -1628,7 +1623,7 @@ def generate_reports(
         # key -- confirmed 2026-09-08: synchronization_service.py no longer
         # deletes out-of-scope candidates, it transitions them in place (see
         # synchronization_service._MARK_OUT_OF_SCOPE_SQL), so nothing is
-        # "removed" from benivo.candidates anymore.
+        # "removed" from candidates anymore.
         candidates_marked_no_longer_eligible_display = sync_metrics.get("marked_no_longer_eligible", "N/A")
 
     summary_rows: List[Any] = [
@@ -1659,6 +1654,7 @@ def generate_reports(
         ("Tier 1", _count_with_pct(population_tier_1_count, len(relocation_yes))),
         ("Tier 3", _count_with_pct(population_tier_3_count, len(relocation_yes))),
         ("Game Presenters and Shufflers", _count_with_pct(population_game_presenters_and_shufflers_count, len(relocation_yes))),
+        ("RAK Operational Staff", _count_with_pct(population_rak_operational_staff_count, len(relocation_yes))),
         ("Data Quality", SECTION_HEADER),
         ("Office Mapping Completeness", _pct(ready_to_post_count, ready_to_post_count + pending_office_mapping_count)),
         ("Home Country Completeness (Effective, Ready To Post)", _pct(ready_to_post_count - ready_missing_home_country, ready_to_post_count)),
@@ -1774,6 +1770,7 @@ def generate_reports(
         "population_tier_1": population_tier_1_count,
         "population_tier_3": population_tier_3_count,
         "population_game_presenters_and_shufflers": population_game_presenters_and_shufflers_count,
+        "population_rak_operational_staff": population_rak_operational_staff_count,
     }
 
     return report_path, report_metrics

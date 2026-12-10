@@ -24,7 +24,7 @@ delivery, no report is ever produced by this script.
 
 Fails closed: an empty result, a duplicate application_eid (defensive --
 should be structurally impossible given application_eid is the primary key
-of benivo.candidates, but checked anyway, consistent with
+of candidates, but checked anyway, consistent with
 load_approved_batch()'s own duplicate policy), or an existing output file
 without --force all abort with no file written.
 

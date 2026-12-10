@@ -5,7 +5,7 @@ from app.services import posting_service as posting
 
 SOME_DATE = datetime.date(2026, 1, 1)
 
-UAT_OFFICES = [{"id": "68da6b8b-1e07-4742-9333-a882e284c3fb", "officeName": "Serbia (Live Casino)"}]
+UAT_OFFICES = [{"id": "68da6b8b-1e07-4742-9333-a882e284c3fb", "officeName": "Serbia (ARRISE Live)"}]
 
 PS = "app.services.posting_service"
 BENIVO_POST = "app.clients.benivo_client.requests.post"
@@ -28,7 +28,7 @@ def _eligible_candidate(**overrides):
         "workflow_state": "Mobility in process",
         "is_relocation_required": "Yes",
         "start_date": SOME_DATE,
-        "workplace": "Serbia Live Casino",
+        "workplace": "Serbia Live Casino", "job_company": "ARRISE Live", "location": "Serbia, Belgrade",
         "benivo_status": "READY_TO_POST",
         "is_vip": False,
     }
@@ -203,7 +203,7 @@ def test_validate_uat_candidate_game_presenter_is_eligible():
 # ---------------------------------------------------------------------------
 
 def test_validate_uat_candidate_stale_cache_but_source_still_mobility_is_eligible():
-    # Cached benivo.candidates.workflow_state says Mobility in process AND
+    # Cached candidates.workflow_state says Mobility in process AND
     # the live source agrees -- fully eligible.
     with patch(f"{PS}.get_candidate_by_application_eid", return_value=_eligible_candidate()), \
          patch(f"{PS}.get_terminal_post_log_application_eids", return_value=set()), \
@@ -215,7 +215,7 @@ def test_validate_uat_candidate_stale_cache_but_source_still_mobility_is_eligibl
 
 
 def test_validate_uat_candidate_stale_cache_but_source_moved_on_is_ineligible():
-    # THE CRITICAL CASE: cached benivo.candidates.workflow_state still says
+    # THE CRITICAL CASE: cached candidates.workflow_state still says
     # "Mobility in process" (stale), but the live Jobvite source has moved
     # to "Offer rescinded" -- must be blocked, exactly the pP98MxwU scenario.
     candidate = _eligible_candidate()  # cached workflow_state == "Mobility in process"

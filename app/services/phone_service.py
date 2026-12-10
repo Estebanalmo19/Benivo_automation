@@ -4,7 +4,7 @@ Confirmed 2026-09-11+ via official Benivo API documentation: Create User
 accepts an optional `phoneNumber` (String, group "Primary Identification and
 Contact Information"), documented example "+0000000000" -- an
 international, "+"-prefixed value. Jobvite's own source
-(candidate.mobile, synced as-is into benivo.candidates.phone_number -- see
+(candidate.mobile, synced as-is into candidates.phone_number -- see
 synchronization_service.py) is inconsistently formatted: roughly 45% of the
 current Mobility-in-process population already carry a leading "+" (an
 international-style value), the rest are bare national/local numbers with

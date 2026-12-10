@@ -26,8 +26,8 @@ COHORT_SQL = """
            pl.benivo_user_id,
            pl.benivo_assignment_id,
            pl.posted_at AS case_created_at
-    FROM benivo.post_log pl
-    JOIN benivo.candidates c ON c.application_eid = pl.application_eid
+    FROM post_log pl
+    JOIN candidates c ON c.application_eid = pl.application_eid
     WHERE pl.action = %(action)s
       AND pl.status = %(status)s
       AND pl.posted_at >= %(go_live_at)s
@@ -62,7 +62,7 @@ DATE_HISTORY_SQL = """
            request_payload,
            posted_at,
            id
-    FROM benivo.post_log
+    FROM post_log
     WHERE application_eid = ANY(%(application_eids)s)
       AND action = ANY(%(actions)s)
       AND status = %(status)s

@@ -47,7 +47,7 @@ from app import config  # noqa: E402
 from app.clients import benivo_client  # noqa: E402
 from app.logging_config import configure_logging  # noqa: E402
 from app.repositories.candidate_repository import get_ready_candidates  # noqa: E402
-from app.services.office_resolution_service import resolve_office, resolve_office_name  # noqa: E402
+from app.services.office_resolution_service import resolve_candidate_office_name, resolve_office  # noqa: E402
 from app.services.posting_service import _validate_payload, build_benivo_payload  # noqa: E402
 from app.services.start_date_service import resolve_effective_start_date  # noqa: E402
 from app.utils.helpers import mask_email  # noqa: E402
@@ -108,6 +108,8 @@ def evaluate_candidate(
     return {
         "application_eid": candidate.get("application_eid"),
         "workplace": candidate.get("workplace"),
+        "workplace_key": workplace_key(candidate),
+        "expected_mapped_office_name": resolve_candidate_office_name(candidate),
         "email_masked": mask_email(candidate.get("email")),
         "office_resolved": office is not None,
         "resolved_office_name": office.get("officeName") if office else None,
@@ -117,17 +119,22 @@ def evaluate_candidate(
     }
 
 
+def workplace_key(candidate: Dict[str, Any]) -> str:
+    """Raw site / company / job location -- the combination WORKPLACE_RULES resolves on."""
+    return f"{candidate.get('workplace')} / {candidate.get('job_company')} / {candidate.get('location')}"
+
+
 def aggregate_by_workplace(results: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     summary: Dict[str, Dict[str, Any]] = {}
 
     for result in results:
-        workplace = result["workplace"]
+        key = result["workplace_key"]
         entry = summary.setdefault(
-            workplace,
+            key,
             {
-                "workplace": workplace,
+                "workplace": result["workplace"],
                 "candidate_count": 0,
-                "expected_mapped_office_name": resolve_office_name(workplace),
+                "expected_mapped_office_name": result["expected_mapped_office_name"],
                 "resolved_office_name": None,
                 "resolved_office_id": None,
                 "status": "UNRESOLVED",

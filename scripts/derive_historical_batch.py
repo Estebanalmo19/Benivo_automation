@@ -8,7 +8,7 @@ Selection semantics: every candidate who currently passes every normal
 posting safety gate (benivo_status = READY_TO_POST, is_relocation_required
 = Yes, a valid non-blank application_eid, the live authoritative Jobvite
 workflow re-check, no terminal CREATE_USER SUCCESS/ALREADY_EXISTS result)
-AND whose benivo.scope_history.first_seen_in_scope_at is strictly BEFORE
+AND whose scope_history.first_seen_in_scope_at is strictly BEFORE
 T0. See app.repositories.candidate_repository.get_historical_batch_candidates()
 for the exact query -- deliberately the mirror image of
 get_ready_candidates()'s go-live clause (first_seen_in_scope_at >=

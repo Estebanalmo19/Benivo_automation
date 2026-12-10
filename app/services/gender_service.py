@@ -3,7 +3,7 @@
 Confirmed 2026-09-11+ via official Benivo API documentation: Create User
 accepts an optional `gender` (String, group "Demographics") with documented
 accepted values Female / Male / Other. Jobvite's own source
-(application.gender, synced as-is into benivo.candidates.gender -- see
+(application.gender, synced as-is into candidates.gender -- see
 synchronization_service.py) produces exactly Male / Female / Undefined.
 
 "Undefined" is Jobvite's own value for an unanswered EEO-style field, not a
@@ -19,7 +19,7 @@ genuinely new, unexpected value -- not just "Undefined") fails safely to
 None and is logged, never guessed into "Other" or anything else. A new
 confirmed Jobvite value should be added here explicitly, the same way
 country_code_service.COUNTRY_NAME_TO_ISO2 and
-office_resolution_service.WORKPLACE_TO_OFFICE_NAME are grown.
+office_resolution_service.WORKPLACE_RULES are grown.
 """
 
 import logging

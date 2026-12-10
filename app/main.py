@@ -1,8 +1,8 @@
 """Benivo Automation entry point.
 
 Usage:
-    python -m app.main sync       -- synchronize benivo.candidates only
-    python -m app.main classify   -- re-classify benivo.candidates only
+    python -m app.main sync       -- synchronize candidates only
+    python -m app.main classify   -- re-classify candidates only
     python -m app.main report     -- generate the operational report only (never posts, regardless of BENIVO_DRY_RUN)
     python -m app.main post       -- select + post eligible candidates (respects BENIVO_DRY_RUN), then report
     python -m app.main post --no-report-delivery
@@ -35,6 +35,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from app import config
+from app.clients.database_client import verify_active_schema
 from app.logging_config import configure_logging
 from app.models.bob_reconciliation import STEP_COMPLETED, STEP_DISABLED, STEP_FAILED, BobReconciliationRun
 from app.services import (
@@ -302,6 +303,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     args = build_parser().parse_args(argv)
+
+    try:
+        logger.info("Database schema: %s", verify_active_schema())
+    except Exception as exc:
+        logger.error("%s", exc)
+        return 1
 
     try:
         return COMMANDS[args.command](args)

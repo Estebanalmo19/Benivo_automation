@@ -5,6 +5,12 @@ import pytest
 from app import main as app_main
 
 
+@pytest.fixture(autouse=True)
+def _schema_check_passes():
+    with patch("app.main.verify_active_schema", return_value="benivo") as mock_verify:
+        yield mock_verify
+
+
 def test_main_returns_1_on_missing_configuration(monkeypatch):
     with patch("app.main.config.validate", side_effect=RuntimeError("Missing required configuration: DB_HOST")):
         assert app_main.main(["sync"]) == 1
@@ -474,3 +480,12 @@ def test_reconcile_is_a_registered_command_and_run_is_unchanged():
     assert app_main.COMMANDS["reconcile"] is app_main.cmd_reconcile
     assert app_main.COMMANDS["run"] is app_main.cmd_run
     assert "reconcile" in app_main.build_parser().parse_args(["reconcile"]).command
+
+
+def test_main_returns_1_and_runs_nothing_when_schema_check_fails():
+    with patch("app.main.config.validate"), \
+         patch("app.main.verify_active_schema", side_effect=RuntimeError("current_schema() is None")), \
+         patch("app.main.synchronization_service.sync_candidates") as mock_sync:
+        assert app_main.main(["sync"]) == 1
+
+    mock_sync.assert_not_called()

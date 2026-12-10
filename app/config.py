@@ -17,7 +17,8 @@ via monkeypatch.setenv() + calling the function again.
 
 import os
 from datetime import datetime
-from typing import FrozenSet, List, Optional
+from typing import Dict, FrozenSet, List, Mapping, Optional
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -31,6 +32,18 @@ DB_PORT = os.getenv("DB_PORT")
 DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
+
+# --- Database schema (optional, static) ---------------------------------------
+# UAT and Production share one PostgreSQL database (cross-schema joins to
+# jv_arrise_data_schema/hibob_etl require it) but never share automation
+# state: UAT uses schema "benivo", Production "benivo_prod". Every
+# connection's search_path is set to ONLY this schema (database_client),
+# so application SQL is unqualified and a missing schema fails loudly
+# instead of falling back to another one. Allowlisted -- it is interpolated
+# into the connection options.
+DEFAULT_DB_SCHEMA = "benivo"
+ALLOWED_DB_SCHEMAS: FrozenSet[str] = frozenset({"benivo", "benivo_prod"})
+DB_SCHEMA = (os.getenv("DB_SCHEMA") or DEFAULT_DB_SCHEMA).strip()
 
 # --- Benivo API (required, static) --------------------------------------------
 BENIVO_CLIENT_ID = os.getenv("BENIVO_CLIENT_ID")
@@ -50,6 +63,29 @@ BENIVO_REFDATA_URL = os.getenv("BENIVO_REFDATA_URL")
 BENIVO_CREATE_USER_URL = os.getenv("BENIVO_CREATE_USER_URL")
 BENIVO_USER_LOOKUP_URL = os.getenv("BENIVO_USER_LOOKUP_URL")
 BENIVO_CASE_URL = os.getenv("BENIVO_CASE_URL")
+
+# --- Benivo environment <-> DB schema isolation --------------------------------
+# Every Benivo endpoint must belong to ONE known environment, and that
+# environment dictates DB_SCHEMA: UAT endpoints only with "benivo",
+# Production endpoints only with "benivo_prod". Hosts are matched exactly
+# (https, default port). PRODUCTION hosts are deliberately EMPTY until
+# Benivo confirms them: any non-UAT host fails validation, so Production
+# API calls cannot run at all -- let alone against UAT tables -- until the
+# confirmed hosts are added here in a reviewed code change.
+ENV_UAT = "uat"
+ENV_PRODUCTION = "production"
+BENIVO_ENVIRONMENT_HOSTS: Dict[str, FrozenSet[str]] = {
+    ENV_UAT: frozenset({"externalapi.uat.benivo.com", "hubapi.uat.benivo.com"}),
+    ENV_PRODUCTION: frozenset(),  # unverified -- add only once Benivo confirms
+}
+ENVIRONMENT_DB_SCHEMA: Dict[str, str] = {ENV_UAT: "benivo", ENV_PRODUCTION: "benivo_prod"}
+BENIVO_URL_SETTING_NAMES = (
+    "BENIVO_TOKEN_URL",
+    "BENIVO_REFDATA_URL",
+    "BENIVO_CREATE_USER_URL",
+    "BENIVO_USER_LOOKUP_URL",
+    "BENIVO_CASE_URL",
+)
 
 REQUIRED_SETTINGS = {
     "DB_HOST": DB_HOST,
@@ -84,6 +120,75 @@ def validate() -> None:
 
     if BENIVO_GRANT_TYPE != "client_credentials":
         raise RuntimeError("BENIVO_GRANT_TYPE must be exactly 'client_credentials'.")
+
+    validate_db_schema(DB_SCHEMA)
+    validate_environment_isolation()
+
+
+def benivo_url_settings() -> Dict[str, Optional[str]]:
+    return {name: REQUIRED_SETTINGS.get(name) for name in BENIVO_URL_SETTING_NAMES}
+
+
+def _benivo_url_environment(name: str, url: Optional[str]) -> str:
+    """The environment a single Benivo URL belongs to; raises otherwise."""
+    parts = urlsplit((url or "").strip())
+    host = (parts.hostname or "").lower()
+
+    if parts.scheme != "https" or parts.username or parts.password or parts.port not in (None, 443):
+        raise RuntimeError(f"{name} must be a plain https:// Benivo URL.")
+
+    for environment, hosts in BENIVO_ENVIRONMENT_HOSTS.items():
+        if host in hosts:
+            return environment
+
+    raise RuntimeError(
+        f"{name} host {host!r} is not a supported/verified Benivo host "
+        f"(UAT: {sorted(BENIVO_ENVIRONMENT_HOSTS[ENV_UAT])}; "
+        f"Production: {sorted(BENIVO_ENVIRONMENT_HOSTS[ENV_PRODUCTION]) or 'none verified yet'})."
+    )
+
+
+def validate_environment_isolation(
+    urls: Optional[Mapping[str, Optional[str]]] = None, schema: Optional[str] = None
+) -> str:
+    """
+    Cross-checks the Benivo endpoints against DB_SCHEMA and returns the
+    environment ("uat"/"production"). Raises when any URL is unknown, the
+    URLs mix environments, or DB_SCHEMA is not the environment's schema.
+    Called by validate() at startup AND by benivo_client.get_access_token()
+    before every token request, so no entry point can call Benivo with a
+    mismatched configuration. Hosts only are reported, never full URLs.
+    """
+    urls = benivo_url_settings() if urls is None else urls
+    schema = validate_db_schema(DB_SCHEMA if schema is None else schema)
+
+    environments = {name: _benivo_url_environment(name, url) for name, url in urls.items()}
+    distinct = set(environments.values())
+
+    if len(distinct) != 1:
+        raise RuntimeError(
+            "Benivo endpoints mix environments: "
+            + ", ".join(f"{name}={env}" for name, env in sorted(environments.items()))
+            + "."
+        )
+
+    environment = distinct.pop()
+    expected_schema = ENVIRONMENT_DB_SCHEMA[environment]
+
+    if schema != expected_schema:
+        raise RuntimeError(
+            f"Benivo {environment} endpoints require DB_SCHEMA={expected_schema!r} (got {schema!r})."
+        )
+
+    return environment
+
+
+def validate_db_schema(schema: str) -> str:
+    if schema not in ALLOWED_DB_SCHEMAS:
+        raise RuntimeError(
+            f"DB_SCHEMA must be one of {sorted(ALLOWED_DB_SCHEMAS)} (got {schema!r})."
+        )
+    return schema
 
 
 # --- Execution behavior (optional, dynamic -- read fresh every call) ---------
@@ -127,7 +232,7 @@ def go_live_at() -> Optional[datetime]:
     changes until this is deliberately set).
 
     Set this ONCE, at the actual go-live moment, and only AFTER the
-    benivo.scope_history baseline backfill (see
+    scope_history baseline backfill (see
     scripts/backfill_scope_history.py) has already been run -- otherwise
     every pre-existing backlog candidate would have no scope_history row
     yet and would be excluded from auto-posting forever, never becoming

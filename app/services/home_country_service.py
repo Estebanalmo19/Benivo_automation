@@ -3,9 +3,9 @@ current_country fallback when the primary is missing.
 
 Investigated 2026-08-10 (Country Data Issues investigation, pdr4myw7/
 p6Ejaywg): application.customField[fieldCode=candidate_home_country] --
-the confirmed primary source for benivo.candidates.home_country -- does not
+the confirmed primary source for candidates.home_country -- does not
 exist for every candidate. Jobvite's own candidate-profile country field
-(raw_payload.countryName, synced into benivo.candidates.current_country --
+(raw_payload.countryName, synced into candidates.current_country --
 see synchronization_service.py) covered 100% of the candidates missing
 home_country at the time of that investigation. It is a structured field,
 never parsed from the 'location' display string ("city, state country") or

@@ -35,7 +35,27 @@ def _get_headers(access_token: str) -> Dict[str, str]:
     }
 
 
+def assert_environment_isolation() -> str:
+    """The URLs this module actually calls must match DB_SCHEMA's environment
+    (config.validate_environment_isolation) -- see get_access_token()."""
+    return config.validate_environment_isolation(
+        {
+            "BENIVO_TOKEN_URL": TOKEN_URL,
+            "BENIVO_REFDATA_URL": REFDATA_URL,
+            "BENIVO_CREATE_USER_URL": CREATE_USER_URL,
+            "BENIVO_USER_LOOKUP_URL": USER_ASSIGNMENT_URL,
+            "BENIVO_CASE_URL": CASE_URL,
+        }
+    )
+
+
 def get_access_token() -> str:
+    # Every Benivo call (read or write) needs this token, so checking here
+    # guarantees no API call runs with endpoints from one environment and
+    # automation tables from another -- even from a script that skipped
+    # config.validate(). Raises before any network I/O.
+    assert_environment_isolation()
+
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/x-www-form-urlencoded",

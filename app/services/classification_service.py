@@ -1,4 +1,4 @@
-"""Business classification of benivo.candidates rows.
+"""Business classification of candidates rows.
 
 The only place candidate-readiness business rules live. Runs after
 synchronization_service.sync_candidates() and re-evaluates every
@@ -9,10 +9,12 @@ up automatically on the next run.
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import psycopg2
 
+from app import config
+from app.clients import benivo_client
 from app.clients.database_client import transaction
 from app.models.domain import (
     EXCLUDED_MOBILITY_SUPPORT,
@@ -25,9 +27,9 @@ from app.models.domain import (
     READY_TO_POST,
     TERMINAL_CANDIDATE_STATUSES,
 )
-from app.repositories.candidate_repository import MOBILITY_SUPPORT_SUBQUERY
+from app.repositories.candidate_repository import MOBILITY_SUPPORT_SUBQUERY, WORKPLACE_SOURCE_FIELDS
 from app.services.mobility_scope_service import mobility_support_qualifies
-from app.services.office_resolution_service import resolve_office_name
+from app.services.office_resolution_service import available_office_names, resolve_office_name
 from app.services.start_date_service import resolve_effective_start_date
 
 logger = logging.getLogger(__name__)
@@ -44,24 +46,36 @@ def classify(
     execution_timestamp: datetime,
     mobility_support: Optional[str] = None,
     workflow_state: Optional[str] = None,
+    company: Optional[str] = None,
+    location: Optional[str] = None,
+    office_names_in_refdata: Optional[Set[str]] = None,
 ) -> str:
     """
     Pure business rule, no network I/O (office resolution is against the
-    static, explicit office_resolution_service.WORKPLACE_TO_OFFICE_NAME
-    mapping only -- no API call):
+    static, explicit office_resolution_service.WORKPLACE_RULES -- workplace
+    is the raw Jobvite site, company/location the job's company and
+    "Country, City" -- plus, when the caller supplies it, the set of
+    officeNames present in live refdata; never an API call from here):
       workflow_state != MOBILITY_WORKFLOW_STATE                  -> NO_LONGER_ELIGIBLE
       relocation != Yes                                          -> NEEDS_RECRUITER_REVIEW
       mobility_support doesn't request Relocation/Visa/Accommodation
                                                                    -> EXCLUDED_MOBILITY_SUPPORT
       effective start date NOT resolved                          -> PENDING_MISSING_START_DATE
-      workplace unmapped                                         -> PENDING_OFFICE_MAPPING
+      workplace unmapped, or mapped to an officeName absent from
+      office_names_in_refdata (when supplied)                    -> PENDING_OFFICE_MAPPING
       otherwise                                                  -> READY_TO_POST
+
+    office_names_in_refdata=None means "refdata not available to this run"
+    (dry run without BENIVO_ALLOW_REFERENCE_DATA_CALLS, or the fetch
+    failed): only the static mapping is checked, and posting's own live
+    refdata lookup (posting_service.post_single_candidate()) still refuses
+    an unresolved officeId before any Benivo call.
 
     workflow_state is checked FIRST, ahead of every other rule (confirmed
     2026-09-08, defense in depth -- Layer 2 of 3 alongside
     synchronization_service._MARK_OUT_OF_SCOPE_SQL and
     candidate_repository.get_ready_candidates()'s own live re-check). It
-    must be the candidate's row-level benivo.candidates.workflow_state
+    must be the candidate's row-level candidates.workflow_state
     (never re-derived here, never a live Jobvite call) -- that column is
     now ALWAYS kept fresh by synchronization_service.py, whether the
     candidate is currently in scope (refreshed by the UPSERT) or has left
@@ -116,7 +130,12 @@ def classify(
     if not effective_start_date:
         return PENDING_MISSING_START_DATE
 
-    if resolve_office_name(workplace) is None:
+    office_name = resolve_office_name(workplace, company, location)
+
+    if office_name is None:
+        return PENDING_OFFICE_MAPPING
+
+    if office_names_in_refdata is not None and office_name not in office_names_in_refdata:
         return PENDING_OFFICE_MAPPING
 
     return READY_TO_POST
@@ -125,14 +144,39 @@ def classify(
 def _fetch_classifiable_candidates(cur) -> List[Dict[str, Any]]:
     cur.execute(
         f"""
-        SELECT c.id, c.is_relocation_required, c.start_date, c.workplace, c.workflow_state,
-               {MOBILITY_SUPPORT_SUBQUERY}
-        FROM benivo.candidates c
+        SELECT c.id, c.is_relocation_required, c.start_date, c.workplace, c.workflow_state, c.location,
+               {MOBILITY_SUPPORT_SUBQUERY},
+               {WORKPLACE_SOURCE_FIELDS}
+        FROM candidates c
         WHERE c.benivo_status IS DISTINCT FROM %s
         """,
         (POSTED,),
     )
     return cur.fetchall()
+
+
+def _fetch_office_names_in_refdata() -> Optional[Set[str]]:
+    """
+    officeNames with an id in the current environment's live refdata (one
+    read-only GET per run), so a workplace whose office is missing in Benivo
+    stays PENDING_OFFICE_MAPPING instead of READY_TO_POST. Same gate as the
+    other refdata reads: a real (non-dry) run, or
+    BENIVO_ALLOW_REFERENCE_DATA_CALLS. None when not allowed or on failure --
+    classify() then checks the static mapping only (posting still re-checks).
+    """
+    if config.is_dry_run() and not config.allow_reference_data_calls():
+        return None
+
+    try:
+        names = available_office_names(benivo_client.get_refdata(benivo_client.get_access_token()))
+    except Exception:
+        logger.exception("Fetching Benivo refdata for office availability failed; classifying on the static workplace mapping only.")
+        return None
+
+    if names is None:
+        logger.error("Benivo refdata had no usable offices list; classifying on the static workplace mapping only.")
+
+    return names
 
 
 def classify_candidates() -> Dict[str, int]:
@@ -144,6 +188,7 @@ def classify_candidates() -> Dict[str, int]:
     # moments apart could land in different calculated months for no
     # business reason. See start_date_service.resolve_effective_start_date().
     execution_timestamp = datetime.now(timezone.utc)
+    office_names_in_refdata = _fetch_office_names_in_refdata()
 
     counts = {
         READY_TO_POST: 0,
@@ -168,12 +213,15 @@ def classify_candidates() -> Dict[str, int]:
                     execution_timestamp,
                     mobility_support=row["mobility_support"],
                     workflow_state=row["workflow_state"],
+                    company=row["job_company"],
+                    location=row["location"],
+                    office_names_in_refdata=office_names_in_refdata,
                 )
                 counts[new_status] += 1
 
                 cur.execute(
                     """
-                    UPDATE benivo.candidates
+                    UPDATE candidates
                     SET benivo_status = %s, updated_at = NOW()
                     WHERE id = %s AND benivo_status IS DISTINCT FROM %s
                     """,

@@ -2,7 +2,24 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app import config
 from app.clients import benivo_client
+
+UAT_URLS = {
+    "TOKEN_URL": "https://externalapi.uat.benivo.com/idm/v1/Token/OAuth2",
+    "REFDATA_URL": "https://hubapi.uat.benivo.com/v3/api/user/refdata",
+    "CREATE_USER_URL": "https://hubapi.uat.benivo.com/v3/api/user/create",
+    "USER_ASSIGNMENT_URL": "https://hubapi.uat.benivo.com/v3/api/user/userassignment",
+    "CASE_URL": "https://externalapi.uat.benivo.com/clients/v1/Case",
+}
+
+
+@pytest.fixture(autouse=True)
+def _uat_configuration(monkeypatch):
+    """Current UAT configuration, independent of the local .env."""
+    for name, url in UAT_URLS.items():
+        monkeypatch.setattr(benivo_client, name, url)
+    monkeypatch.setattr(config, "DB_SCHEMA", "benivo")
 
 
 def test_get_access_token_uses_mocked_response_only():

@@ -7,8 +7,8 @@ SOME_DATE = datetime.date(2026, 1, 1)
 
 REFDATA = {
     "offices": [
-        {"id": "office-uae-1", "officeName": "UAE (Live Casino)"},
-        {"id": "office-serbia-1", "officeName": "Serbia (Live Casino)"},
+        {"id": "office-uae-1", "officeName": "UAE, RAK (ARRISE)"},
+        {"id": "office-serbia-1", "officeName": "Serbia (ARRISE Live)"},
     ]
 }
 
@@ -23,6 +23,8 @@ def _candidate(**overrides):
         "first_name": "Jane",
         "last_name": "Doe",
         "workplace": "Serbia Live Casino",
+        "job_company": "ARRISE Live",
+        "location": "Serbia, Belgrade",
         "start_date": SOME_DATE,
         "home_country": "Serbia",
         "current_country": "Serbia",
@@ -152,16 +154,17 @@ def test_resolved_office_is_aggregated_correctly():
     assert summary["office_resolved"] == 1
     assert summary["office_unresolved"] == 0
 
-    entry = summary["workplace_summary"]["Serbia Live Casino"]
+    entry = summary["workplace_summary"]["Serbia Live Casino / ARRISE Live / Serbia, Belgrade"]
+    assert entry["workplace"] == "Serbia Live Casino"
     assert entry["status"] == "RESOLVED"
-    assert entry["resolved_office_name"] == "Serbia (Live Casino)"
+    assert entry["resolved_office_name"] == "Serbia (ARRISE Live)"
     assert entry["resolved_office_id"] == "office-serbia-1"
-    assert entry["expected_mapped_office_name"] == "Serbia (Live Casino)"
+    assert entry["expected_mapped_office_name"] == "Serbia (ARRISE Live)"
     assert entry["candidate_count"] == 1
 
 
 def test_unresolved_workplace_is_reported_correctly():
-    # "Nowhere Casino" has no entry in WORKPLACE_TO_OFFICE_NAME at all.
+    # "Nowhere Casino" matches no WORKPLACE_RULES entry at all.
     candidate = _candidate(application_eid="APP-2", workplace="Nowhere Casino")
 
     with patch(f"{VS}.get_ready_candidates", return_value=[candidate]), \
@@ -172,7 +175,7 @@ def test_unresolved_workplace_is_reported_correctly():
     assert summary["office_resolved"] == 0
     assert summary["office_unresolved"] == 1
 
-    entry = summary["workplace_summary"]["Nowhere Casino"]
+    entry = summary["workplace_summary"]["Nowhere Casino / ARRISE Live / Serbia, Belgrade"]
     assert entry["status"] == "UNRESOLVED"
     assert entry["resolved_office_name"] is None
     assert entry["resolved_office_id"] is None
@@ -186,19 +189,19 @@ def test_unresolved_workplace_is_reported_correctly():
 
 
 def test_mapped_but_missing_from_live_refdata_is_unresolved():
-    # "Malta" IS in WORKPLACE_TO_OFFICE_NAME, but "Malta (Global)" is not in
+    # Malta / ARRISE IS in WORKPLACE_RULES, but "Malta (ARRISE)" is not in
     # this particular refdata response -- must resolve to UNRESOLVED, never
     # invented from the local mapping alone.
-    candidate = _candidate(application_eid="APP-3", workplace="Malta")
+    candidate = _candidate(application_eid="APP-3", workplace="Malta", job_company="ARRISE", location="Malta, Sliema")
 
     with patch(f"{VS}.get_ready_candidates", return_value=[candidate]), \
          patch("app.clients.benivo_client.get_access_token", return_value="tok"), \
          patch("app.clients.benivo_client.get_refdata", return_value=REFDATA):
         summary = validator.run_validation()
 
-    entry = summary["workplace_summary"]["Malta"]
+    entry = summary["workplace_summary"]["Malta / ARRISE / Malta, Sliema"]
     assert entry["status"] == "UNRESOLVED"
-    assert entry["expected_mapped_office_name"] == "Malta (Global)"
+    assert entry["expected_mapped_office_name"] == "Malta (ARRISE)"
     assert entry["resolved_office_name"] is None
 
 

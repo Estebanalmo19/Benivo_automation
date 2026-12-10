@@ -1,4 +1,4 @@
-"""Structural synchronization of benivo.candidates from jv_arrise_data_schema.jobvite_applications.
+"""Structural synchronization of candidates from jv_arrise_data_schema.jobvite_applications.
 
 Pure data synchronization only: no business classification, no posting
 decisions. See classification_service.py for business rules.
@@ -56,7 +56,7 @@ DEFAULT_BENIVO_STATUS = "PENDING"
 #     (label "Candidate home country"). Confirmed as the correct,
 #     purpose-built source (distinct from the candidate's top-level mailing
 #     address country) during the 2026-08-06 audit; previously present in
-#     raw_payload but never wired into this UPSERT -- benivo.candidates
+#     raw_payload but never wired into this UPSERT -- candidates
 #     .home_country stayed NULL despite the column already existing.
 #   current_country <- raw_payload.countryName (top-level candidate-profile
 #     field, sibling of firstName/lastName/email -- NOT parsed from the
@@ -149,7 +149,7 @@ PHONE_SOURCE_SELECTION_SQL = f"""(
     ) AS phone_number"""
 
 _UPSERT_SQL = f"""
-INSERT INTO benivo.candidates (
+INSERT INTO candidates (
     application_eid,
     candidate_eid,
     email,
@@ -260,11 +260,11 @@ DO UPDATE SET
 # whole mechanism: an application_eid is inserted here exactly once, ever,
 # so first_seen_in_scope_at survives _DELETE_OUT_OF_SCOPE_SQL below
 # removing (and a later sync re-inserting) the SAME application_eid's
-# benivo.candidates row any number of times -- a candidate leaving Mobility
+# candidates row any number of times -- a candidate leaving Mobility
 # and re-entering later never looks "new" again. Uses the identical scope
 # predicate as _UPSERT_SQL so the two never disagree about who's in scope.
 _SCOPE_HISTORY_UPSERT_SQL = """
-INSERT INTO benivo.scope_history (application_eid, candidate_eid, first_seen_in_scope_at)
+INSERT INTO scope_history (application_eid, candidate_eid, first_seen_in_scope_at)
 SELECT DISTINCT j.application_eid, j.candidate_eid, NOW()
 FROM jv_arrise_data_schema.jobvite_applications j
 CROSS JOIN LATERAL jsonb_array_elements(
@@ -308,7 +308,7 @@ ON CONFLICT (application_eid) DO NOTHING;
 # reclassified normally by classification_service.classify() on the next
 # run -- nothing prevents re-entry.
 _MARK_OUT_OF_SCOPE_SQL = """
-UPDATE benivo.candidates c
+UPDATE candidates c
 SET workflow_state = COALESCE(
         (
             SELECT j.workflow_state
@@ -336,7 +336,7 @@ WHERE c.benivo_status IS DISTINCT FROM %(posted_status)s
 
 def sync_candidates() -> Dict[str, Any]:
     """
-    Refresh benivo.candidates from jv_arrise_data_schema.jobvite_applications:
+    Refresh candidates from jv_arrise_data_schema.jobvite_applications:
     upsert current matches, transition rows no longer in scope to
     NO_LONGER_ELIGIBLE (never deleted -- see _MARK_OUT_OF_SCOPE_SQL). One
     transaction; rolls back entirely on failure. Contains no business
@@ -344,7 +344,7 @@ def sync_candidates() -> Dict[str, Any]:
     """
     logger.info(
         "Candidate synchronization started "
-        "(jv_arrise_data_schema.jobvite_applications -> benivo.candidates)."
+        "(jv_arrise_data_schema.jobvite_applications -> candidates)."
     )
 
     params = {

@@ -89,7 +89,7 @@ Jobvite → Benivo
 - VIP custom field → policy
 - workplace / host_country / host_city → officeId
 - home_country → homeCountry (create-user, confirmed 2026-08-10)
-- job_title → hostJobRole (Case PATCH only, confirmed 2026-08-10)
+- job_title → hostJobRole (Case PATCH only, confirmed 2026-08-10; omitted when blank, never null — Mobility 2026-12)
 - home_country → homeLocation.country (Case PATCH only, confirmed 2026-08-10)
 
 Policy rules:
@@ -146,7 +146,10 @@ integration is **implemented**:
 - `assignmentId` returned by `create-user` **is** the `caseId` required by
   `PATCH https://externalapi.uat.benivo.com/clients/v1/Case`.
 - Job Title (`candidates.job_title`, synced from Jobvite) maps to
-  `hostJobRole` on the Case PATCH payload.
+  `hostJobRole` on the Case PATCH payload. Mobility (2026-12): Benivo may
+  create new Job Title options from it; a missing/blank title (and an
+  unresolved home country) is omitted, never sent as null, because Case
+  updates are partial and null clears the Benivo value.
 - `create-user` now populates `homeCountry` from `candidates.home_country`
   (already synced from Jobvite's `candidate_home_country` custom field).
 - The Case PATCH populates `homeLocation.country`, also from

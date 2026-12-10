@@ -17,7 +17,8 @@ def test_validate_raises_naming_exact_missing_settings(monkeypatch):
 
 
 def test_validate_rejects_wrong_grant_type(monkeypatch):
-    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x"})
+    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x", **{n: "https://externalapi.uat.benivo.com/x" for n in config.BENIVO_URL_SETTING_NAMES}})
+    monkeypatch.setattr(config, "DB_SCHEMA", "benivo")
     monkeypatch.setattr(config, "BENIVO_GRANT_TYPE", "password")
 
     with pytest.raises(RuntimeError, match="client_credentials"):
@@ -25,7 +26,8 @@ def test_validate_rejects_wrong_grant_type(monkeypatch):
 
 
 def test_validate_passes_when_everything_present(monkeypatch):
-    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x"})
+    monkeypatch.setattr(config, "REQUIRED_SETTINGS", {"DB_HOST": "x", **{n: "https://externalapi.uat.benivo.com/x" for n in config.BENIVO_URL_SETTING_NAMES}})
+    monkeypatch.setattr(config, "DB_SCHEMA", "benivo")
     monkeypatch.setattr(config, "BENIVO_GRANT_TYPE", "client_credentials")
 
     config.validate()  # must not raise

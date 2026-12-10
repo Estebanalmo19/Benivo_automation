@@ -42,7 +42,7 @@ def recruiter_read_back(monkeypatch):
 
 
 class FakePostLog:
-    """In-memory benivo.post_log + candidates join, same selection rules as the SQL."""
+    """In-memory post_log + candidates join, same selection rules as the SQL."""
 
     def __init__(self):
         self.rows = []

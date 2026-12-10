@@ -1,4 +1,4 @@
-"""Read/write access to benivo.candidates. No business rules here -- see app/services."""
+"""Read/write access to candidates. No business rules here -- see app/services."""
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -43,7 +43,7 @@ MOBILITY_SUPPORT_SUBQUERY = """(
         LIMIT 1
     ) AS mobility_support"""
 
-# Recruiter enrichment source, read from benivo.candidates.source_payload --
+# Recruiter enrichment source, read from candidates.source_payload --
 # the full raw Jobvite payload the sync already refreshes every run -- so no
 # new column/migration is needed: the candidate's ASSIGNED recruiter email
 # (application.customField fieldCode='recruiter') and the requisition's
@@ -62,6 +62,16 @@ RECRUITER_SOURCE_FIELDS = """(
     ) AS assigned_recruiter_email,
     c.source_payload->'application'->'job'->'recruiters' AS job_recruiters"""
 
+# Workplace + Population source (Mobility 2026-12), read from the raw Jobvite
+# payload the sync already refreshes into candidates.source_payload
+# every run -- no new column/migration. Company separates ARRISE from ARRISE
+# Live workplaces; categoryName is the Presenter/Shuffler requisition
+# template equivalent (see population_service.classify_position()). Host
+# Country/City come from c.location (= application.job.location). See
+# office_resolution_service.WORKPLACE_RULES.
+WORKPLACE_SOURCE_FIELDS = """c.source_payload->'application'->'job'->>'company' AS job_company,
+    c.source_payload->'application'->'job'->>'categoryName' AS job_category"""
+
 READY_CANDIDATE_FIELDS = f"""
     c.id, c.application_eid, c.candidate_eid, c.email, c.first_name, c.last_name,
     c.job_title, c.requisition_id, c.workplace, c.host_country, c.host_city,
@@ -71,16 +81,18 @@ READY_CANDIDATE_FIELDS = f"""
     c.citizenship, c.employee_id, c.billing_entity, c.host_legal_entity,
     c.host_business_unit, c.current_country, c.agency_name,
     {DEALER_SHUFFLER_SUBQUERY},
-    {RECRUITER_SOURCE_FIELDS}
+    {RECRUITER_SOURCE_FIELDS},
+    {WORKPLACE_SOURCE_FIELDS}
 """
 
 REPORTING_FIELDS = f"""
     c.id, c.application_eid, c.candidate_eid, c.email, c.first_name, c.last_name,
     c.job_title, c.requisition_id, c.workplace, c.host_country, c.host_city,
     c.start_date, c.benivo_status, c.created_at, c.updated_at,
-    c.is_vip, c.home_country, c.current_country, c.agency_name,
+    c.is_vip, c.home_country, c.current_country, c.agency_name, c.location,
     {DEALER_SHUFFLER_SUBQUERY},
-    {MOBILITY_SUPPORT_SUBQUERY}
+    {MOBILITY_SUPPORT_SUBQUERY},
+    {WORKPLACE_SOURCE_FIELDS}
 """
 
 FULL_REPORT_FIELDS = f"""
@@ -90,7 +102,8 @@ FULL_REPORT_FIELDS = f"""
     c.is_vip, c.home_country, c.home_city, c.phone_number, c.gender, c.benivo_assignment_id,
     c.current_country, c.agency_name, c.created_at, c.updated_at,
     {DEALER_SHUFFLER_SUBQUERY},
-    {MOBILITY_SUPPORT_SUBQUERY}
+    {MOBILITY_SUPPORT_SUBQUERY},
+    {WORKPLACE_SOURCE_FIELDS}
 """
 
 
@@ -104,9 +117,9 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
     candidates.
 
     FINAL POSTING SAFETY GATE (confirmed 2026-09-08, defense in depth):
-    this deliberately does NOT trust benivo.candidates.benivo_status/
+    this deliberately does NOT trust candidates.benivo_status/
     workflow_state alone. Investigation of application_eid=pP98MxwU (Babak
-    Guliyev) found 438 of 520 benivo.candidates rows cached as
+    Guliyev) found 438 of 520 candidates rows cached as
     READY_TO_POST whose AUTHORITATIVE jv_arrise_data_schema.
     jobvite_applications.workflow_state had already moved on (Offer
     rescinded/rejected, Hired, ...) -- stale because
@@ -123,7 +136,7 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
 
     Go-live gating (see docs/PHASE1_ARCHITECTURE.md's Go-Live section):
     when config.go_live_at() is set, a candidate is only auto-selected if
-    benivo.scope_history records it as first seen in the Benivo posting
+    scope_history records it as first seen in the Benivo posting
     scope ON OR AFTER that cutover -- see migrations/0008 and
     synchronization_service.py, which is the only writer of that table.
     A candidate with no scope_history row at all is conservatively excluded
@@ -139,7 +152,7 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
 
     query = f"""
         SELECT {READY_CANDIDATE_FIELDS}
-        FROM benivo.candidates c
+        FROM candidates c
         WHERE c.benivo_status = 'READY_TO_POST'
           AND c.is_relocation_required = 'Yes'
           AND c.application_eid IS NOT NULL
@@ -152,7 +165,7 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
           )
           AND NOT EXISTS (
               SELECT 1
-              FROM benivo.post_log pl
+              FROM post_log pl
               WHERE pl.application_eid = c.application_eid
                 AND pl.action = %(create_user_action)s
                 AND pl.status = ANY(%(terminal_statuses)s)
@@ -161,7 +174,7 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
               %(go_live_at)s IS NULL
               OR EXISTS (
                   SELECT 1
-                  FROM benivo.scope_history sh
+                  FROM scope_history sh
                   WHERE sh.application_eid = c.application_eid
                     AND sh.first_seen_in_scope_at >= %(go_live_at)s
               )
@@ -187,20 +200,20 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
 def get_scope_history_map() -> Dict[str, datetime]:
     """
     application_eid -> first_seen_in_scope_at, from the durable
-    benivo.scope_history audit table (see migrations/0008). Report-only
+    scope_history audit table (see migrations/0008). Report-only
     read used by reporting_service.py to compute the go-live category
     without touching benivo_status -- see get_ready_candidates() for the
     actual posting-selection use of the same table.
     """
     with db_cursor() as cur:
-        cur.execute("SELECT application_eid, first_seen_in_scope_at FROM benivo.scope_history")
+        cur.execute("SELECT application_eid, first_seen_in_scope_at FROM scope_history")
         return {row["application_eid"]: row["first_seen_in_scope_at"] for row in cur.fetchall()}
 
 
 def get_candidates_missing_start_date() -> List[Dict[str, Any]]:
     query = f"""
         SELECT {REPORTING_FIELDS}
-        FROM benivo.candidates c
+        FROM candidates c
         WHERE c.benivo_status = 'PENDING_MISSING_START_DATE'
           AND c.is_relocation_required = 'Yes'
         ORDER BY c.created_at, c.id
@@ -214,7 +227,7 @@ def get_candidates_missing_start_date() -> List[Dict[str, Any]]:
 def get_candidates_needing_review() -> List[Dict[str, Any]]:
     query = f"""
         SELECT {REPORTING_FIELDS}
-        FROM benivo.candidates c
+        FROM candidates c
         WHERE c.benivo_status = 'NEEDS_RECRUITER_REVIEW'
         ORDER BY c.created_at, c.id
     """
@@ -228,7 +241,7 @@ def get_all_candidates_for_report() -> List[Dict[str, Any]]:
     """Every currently synced candidate with the full field set the operational report needs."""
     query = f"""
         SELECT {FULL_REPORT_FIELDS}
-        FROM benivo.candidates c
+        FROM candidates c
         ORDER BY c.created_at, c.id
     """
 
@@ -254,7 +267,7 @@ def get_historical_batch_candidates(t0: datetime) -> List[Dict[str, Any]]:
     is_relocation_required, a valid application_eid, the live Jobvite
     workflow re-check, the terminal post_log exclusion) -- this function
     grants no exception to any of those, it only changes which scope-entry
-    time window is being asked about. Requires an actual benivo.scope_history
+    time window is being asked about. Requires an actual scope_history
     row (INNER JOIN, not LEFT JOIN) -- exactly like get_ready_candidates()'s
     own EXISTS check, a candidate with no recorded first_seen_in_scope_at is
     conservatively excluded rather than assumed historical.
@@ -271,8 +284,8 @@ def get_historical_batch_candidates(t0: datetime) -> List[Dict[str, Any]]:
             c.application_eid,
             c.workplace,
             sh.first_seen_in_scope_at
-        FROM benivo.candidates c
-        JOIN benivo.scope_history sh ON sh.application_eid = c.application_eid
+        FROM candidates c
+        JOIN scope_history sh ON sh.application_eid = c.application_eid
         WHERE c.benivo_status = 'READY_TO_POST'
           AND c.is_relocation_required = 'Yes'
           AND c.application_eid IS NOT NULL
@@ -286,7 +299,7 @@ def get_historical_batch_candidates(t0: datetime) -> List[Dict[str, Any]]:
           )
           AND NOT EXISTS (
               SELECT 1
-              FROM benivo.post_log pl
+              FROM post_log pl
               WHERE pl.application_eid = c.application_eid
                 AND pl.action = %(create_user_action)s
                 AND pl.status = ANY(%(terminal_statuses)s)
@@ -324,7 +337,7 @@ def get_workplace_and_first_seen(application_eids: List[str]) -> List[Dict[str, 
     grouping-metadata lookup for a set the caller already trusts. Returns
     only application_eid, workplace, and first_seen_in_scope_at -- no PII
     column is ever selected. Rows are returned only for application_eids
-    that still have both a benivo.candidates row and a benivo.scope_history
+    that still have both a candidates row and a scope_history
     row (INNER JOIN) -- an eid missing either is simply absent from the
     result rather than erroring, so callers must handle a partial result.
     """
@@ -336,8 +349,8 @@ def get_workplace_and_first_seen(application_eids: List[str]) -> List[Dict[str, 
             c.application_eid,
             c.workplace,
             sh.first_seen_in_scope_at
-        FROM benivo.candidates c
-        JOIN benivo.scope_history sh ON sh.application_eid = c.application_eid
+        FROM candidates c
+        JOIN scope_history sh ON sh.application_eid = c.application_eid
         WHERE c.application_eid = ANY(%(application_eids)s)
         ORDER BY sh.first_seen_in_scope_at, c.application_eid
     """
@@ -351,7 +364,7 @@ def get_candidate_by_application_eid(application_eid: str) -> Optional[Dict[str,
     """Fetch one candidate by application_eid regardless of eligibility -- used for explicit UAT candidate validation."""
     query = f"""
         SELECT {FULL_REPORT_FIELDS}, {RECRUITER_SOURCE_FIELDS}
-        FROM benivo.candidates c
+        FROM candidates c
         WHERE c.application_eid = %(application_eid)s
     """
 
@@ -365,7 +378,7 @@ def get_source_workflow_state(application_eid: str) -> Optional[str]:
     """
     Live read of the AUTHORITATIVE Jobvite workflow_state for one
     application_eid, straight from jv_arrise_data_schema.jobvite_applications
-    -- deliberately NEVER benivo.candidates.workflow_state, which is a
+    -- deliberately NEVER candidates.workflow_state, which is a
     synced snapshot only refreshed while the candidate stays in scope (see
     synchronization_service.py). Confirmed 2026-09-08: used as the final
     posting safety gate for the single-candidate UAT override path (see
@@ -397,7 +410,7 @@ def update_candidate_after_posting(
     """Runs on a cursor already inside a transaction -- caller owns the commit/rollback boundary."""
     cur.execute(
         """
-        UPDATE benivo.candidates
+        UPDATE candidates
         SET benivo_status = %s,
             benivo_user_id = %s,
             benivo_assignment_id = %s,

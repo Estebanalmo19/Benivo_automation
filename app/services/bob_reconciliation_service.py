@@ -10,7 +10,7 @@ the benivo_assignment_id stored on the CREATE_USER/SUCCESS post_log row
 Comparison target = LAST KNOWN SENT STATE, not a live Benivo read. The
 Benivo userassignment read endpoint is unreliable (UAT: user=null for cases
 we created), so each case's dates are compared with what THIS automation
-last successfully sent, rebuilt from benivo.post_log
+last successfully sent, rebuilt from post_log
 (reconstruct_last_sent_state()). Accepted limitation: a manual edit made
 directly in Benivo is invisible here -- it is only overwritten when Bob
 itself changes again.
@@ -72,7 +72,7 @@ Write gates -- a real PATCH needs ALL of:
 Otherwise write_status is DISABLED / DRY_RUN / NOT_ALLOWLISTED and the
 report shows exactly what WOULD be sent; the whole cohort is always
 evaluated and reported. Every real attempt is audited as one append-only
-benivo.post_log row, action UPDATE_BOB_DATES, status SUCCESS (Benivo 2xx)
+post_log row, action UPDATE_BOB_DATES, status SUCCESS (Benivo 2xx)
 or FAILED. Only SUCCESS rows advance the last-known-sent state. If Benivo
 accepted the PATCH but the SUCCESS audit row cannot be written, the case is
 AUDIT_FAILED and logged loudly: the state does not advance, so the next run
@@ -681,7 +681,7 @@ def build_bob_dates_post_log_insert(
     run_id: str, case: Dict[str, Any], payload: Dict[str, Any], response: Dict[str, Any], action: str = ACTION_UPDATE_BOB_DATES
 ) -> Dict[str, Any]:
     """
-    Pure: one append-only benivo.post_log row (action UPDATE_BOB_DATES, or
+    Pure: one append-only post_log row (action UPDATE_BOB_DATES, or
     UPDATE_BOB_EMPLOYEE_ID for the Employee ID PATCH) for one real PATCH attempt, in the same column shape as posting_service's
     CREATE_USER/UPDATE_CASE rows. request_payload is the exact body sent --
     the last-known-sent replay reads it back. status is SUCCESS only for a

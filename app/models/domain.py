@@ -16,7 +16,7 @@ an unwrap step everywhere for no practical benefit.
 # MOBILITY_WORKFLOW_STATE, and an implicit assumption in classify()).
 MOBILITY_WORKFLOW_STATE = "Mobility in process"
 
-# --- benivo.candidates.benivo_status -----------------------------------------
+# --- candidates.benivo_status -----------------------------------------
 PENDING = "PENDING"
 READY_TO_POST = "READY_TO_POST"
 PENDING_MISSING_START_DATE = "PENDING_MISSING_START_DATE"
@@ -54,7 +54,7 @@ POST_FAILED = "POST_FAILED"
 # reclassified normally, not stuck here forever.
 TERMINAL_CANDIDATE_STATUSES = {POSTED}
 
-# --- benivo.post_log.status ---------------------------------------------------
+# --- post_log.status ---------------------------------------------------
 SUCCESS = "SUCCESS"
 ALREADY_EXISTS = "ALREADY_EXISTS"
 FAILED = "FAILED"
@@ -124,3 +124,7 @@ POSTING_RESULT_ACTIONS = (ACTION_CREATE_USER, ACTION_UPDATE_CASE)
 POPULATION_GAME_PRESENTERS_AND_SHUFFLERS = "Game Presenters and Shufflers"
 POPULATION_TIER_1 = "Tier 1"
 POPULATION_TIER_3 = "Tier 3"
+# Mobility 2026-12: UAE / Ras Al-Khaimah / ARRISE Live / not a Game
+# Presenter or Shuffler. Verified verbatim in Benivo UAT refdata['policies']
+# on 2026-12-10 (policies carry no separate id -- the string IS the value).
+POPULATION_RAK_OPERATIONAL_STAFF = "RAK Operational Staff"

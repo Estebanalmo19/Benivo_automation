@@ -166,7 +166,7 @@ def test_record_post_log_row_inserts_in_its_own_transaction():
 
     mock_transaction.assert_called_once_with()
     sql, values = cursor.execute.call_args[0]
-    assert "INSERT INTO benivo.post_log" in sql and "UPDATE_BOB_DATES" in values and 204 in values
+    assert "INSERT INTO post_log" in sql and "UPDATE_BOB_DATES" in values and 204 in values
 
 
 def _migration_0011_sql():
