@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 import scripts.check_cutover_status as status_script
 
 CCS = "scripts.check_cutover_status"
@@ -42,12 +44,18 @@ def test_classify_endpoint_identifies_uat_hostname():
     assert status_script.classify_endpoint("https://hubapi.uat.benivo.com/refdata") == "UAT"
 
 
-def test_classify_endpoint_never_returns_prod_for_a_non_uat_looking_host():
-    # No confirmed production hostname pattern exists in this codebase --
-    # this must report UNKNOWN, never guess PROD.
-    result = status_script.classify_endpoint("https://api.benivo.com/create-user")
-    assert result == "UNKNOWN"
-    assert result != "PROD"
+def test_classify_endpoint_identifies_confirmed_production_hostnames():
+    assert status_script.classify_endpoint("https://externalapi.benivo.com/idm/v1/Token/OAuth2") == "PROD"
+    assert status_script.classify_endpoint("https://hubapi.benivo.com/v3/api/user/refdata") == "PROD"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://api.benivo.com/create-user", "https://uat.benivo.com/x", "https://externalapi.benivo.com.evil.example/x"],
+)
+def test_classify_endpoint_reports_unknown_for_unconfirmed_hosts(url):
+    # Exact allowlist match only -- never guess UAT or PROD.
+    assert status_script.classify_endpoint(url) == "UNKNOWN"
 
 
 def test_classify_endpoint_unset_or_malformed():

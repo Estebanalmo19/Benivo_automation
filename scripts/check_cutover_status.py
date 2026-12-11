@@ -25,13 +25,10 @@ token, any DB connection string, or any endpoint URL's full value (only
 its hostname is ever inspected, and even that is never printed directly --
 only the classification result is).
 
-Endpoint classification is deliberately conservative: "UAT" is returned
-only when the hostname contains the confirmed literal marker
-"uat.benivo.com". This codebase has no confirmed production Benivo
-hostname pattern anywhere (see docs/PHASE1_ARCHITECTURE.md: "Production
-values are not yet confirmed") -- so this classifier NEVER returns "PROD".
-Anything that isn't the confirmed UAT marker is reported "UNKNOWN" rather
-than guessed.
+Endpoint classification is deliberately conservative: "UAT"/"PROD" only
+for an exact match against the Benivo-confirmed host allowlist
+(config.BENIVO_ENVIRONMENT_HOSTS); anything else is "UNKNOWN", never
+guessed.
 
 Usage:
     python scripts/check_cutover_status.py
@@ -48,7 +45,7 @@ import os  # noqa: E402
 
 from app import config  # noqa: E402  (import alone triggers load_dotenv())
 
-CONFIRMED_UAT_HOST_MARKER = "uat.benivo.com"
+ENDPOINT_ENV_LABELS = {config.ENV_UAT: "UAT", config.ENV_PRODUCTION: "PROD"}
 
 TRI_STATE_TRUE_VALUES = {"true", "1", "yes"}
 TRI_STATE_FALSE_VALUES = {"false", "0", "no"}
@@ -92,7 +89,13 @@ def classify_endpoint(url: Optional[str]) -> str:
     except ValueError:
         return "UNKNOWN"
 
-    return "UAT" if CONFIRMED_UAT_HOST_MARKER in hostname.lower() else "UNKNOWN"
+    hostname = hostname.lower()
+
+    for environment, hosts in config.BENIVO_ENVIRONMENT_HOSTS.items():
+        if hostname in hosts:
+            return ENDPOINT_ENV_LABELS[environment]
+
+    return "UNKNOWN"
 
 
 def main(argv: Optional[List[str]] = None) -> int:

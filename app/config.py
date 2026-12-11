@@ -68,15 +68,13 @@ BENIVO_CASE_URL = os.getenv("BENIVO_CASE_URL")
 # Every Benivo endpoint must belong to ONE known environment, and that
 # environment dictates DB_SCHEMA: UAT endpoints only with "benivo",
 # Production endpoints only with "benivo_prod". Hosts are matched exactly
-# (https, default port). PRODUCTION hosts are deliberately EMPTY until
-# Benivo confirms them: any non-UAT host fails validation, so Production
-# API calls cannot run at all -- let alone against UAT tables -- until the
-# confirmed hosts are added here in a reviewed code change.
+# (https, default port); any other host fails validation. Production hosts
+# confirmed by Benivo (Andrew Spencer, 2026-12): the UAT hosts without ".uat".
 ENV_UAT = "uat"
 ENV_PRODUCTION = "production"
 BENIVO_ENVIRONMENT_HOSTS: Dict[str, FrozenSet[str]] = {
     ENV_UAT: frozenset({"externalapi.uat.benivo.com", "hubapi.uat.benivo.com"}),
-    ENV_PRODUCTION: frozenset(),  # unverified -- add only once Benivo confirms
+    ENV_PRODUCTION: frozenset({"externalapi.benivo.com", "hubapi.benivo.com"}),
 }
 ENVIRONMENT_DB_SCHEMA: Dict[str, str] = {ENV_UAT: "benivo", ENV_PRODUCTION: "benivo_prod"}
 BENIVO_URL_SETTING_NAMES = (
@@ -144,7 +142,7 @@ def _benivo_url_environment(name: str, url: Optional[str]) -> str:
     raise RuntimeError(
         f"{name} host {host!r} is not a supported/verified Benivo host "
         f"(UAT: {sorted(BENIVO_ENVIRONMENT_HOSTS[ENV_UAT])}; "
-        f"Production: {sorted(BENIVO_ENVIRONMENT_HOSTS[ENV_PRODUCTION]) or 'none verified yet'})."
+        f"Production: {sorted(BENIVO_ENVIRONMENT_HOSTS[ENV_PRODUCTION])})."
     )
 
 

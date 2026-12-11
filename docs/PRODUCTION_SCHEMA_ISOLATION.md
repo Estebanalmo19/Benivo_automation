@@ -24,9 +24,24 @@ automation state:
 - Benivo endpoints and `DB_SCHEMA` are cross-checked (`config.validate_environment_isolation`)
   at startup and before every Benivo token request: UAT hosts only with
   `benivo`, Production hosts only with `benivo_prod`, no mixing, and only
-  allowlisted hosts. Production hosts are not yet verified, so the
-  Production allowlist (`BENIVO_ENVIRONMENT_HOSTS` in `app/config.py`) is
-  empty and every Production URL fails until Benivo confirms the hosts.
+  allowlisted hosts (`BENIVO_ENVIRONMENT_HOSTS` in `app/config.py`, exact
+  match, https, default port).
+
+## Benivo endpoints per environment
+
+Production hosts confirmed by Benivo (Andrew Spencer, 2026-12): same API
+paths as UAT, without `.uat`. Allowlisted hosts — UAT:
+`externalapi.uat.benivo.com`, `hubapi.uat.benivo.com`; Production:
+`externalapi.benivo.com`, `hubapi.benivo.com`. All five URLs must belong to
+the same environment.
+
+| Setting                  | UAT (`DB_SCHEMA=benivo`)                                     | Production (`DB_SCHEMA=benivo_prod`)                    |
+|--------------------------|--------------------------------------------------------------|---------------------------------------------------------|
+| `BENIVO_TOKEN_URL`       | `https://externalapi.uat.benivo.com/idm/v1/Token/OAuth2`     | `https://externalapi.benivo.com/idm/v1/Token/OAuth2`    |
+| `BENIVO_REFDATA_URL`     | `https://hubapi.uat.benivo.com/v3/api/user/refdata`          | `https://hubapi.benivo.com/v3/api/user/refdata`         |
+| `BENIVO_CREATE_USER_URL` | `https://hubapi.uat.benivo.com/v3/api/user/create`           | `https://hubapi.benivo.com/v3/api/user/create`          |
+| `BENIVO_USER_LOOKUP_URL` | `https://hubapi.uat.benivo.com/v3/api/user/userassignment`   | `https://hubapi.benivo.com/v3/api/user/userassignment`  |
+| `BENIVO_CASE_URL`        | `https://externalapi.uat.benivo.com/clients/v1/Case`         | `https://externalapi.benivo.com/clients/v1/Case`        |
 
 ## Provisioning artifacts (`migrations/baseline/`, not run by `migrate.py`)
 
@@ -43,6 +58,9 @@ is applied to `benivo` before provisioning (`tests/test_schema_baseline.py`
 fails if a benivo-qualified migration is not recorded in it).
 
 ## Phase 2 — provisioning `benivo_prod` (Ubuntu VM, explicit approval)
+
+**Status: done on VM1** — `benivo_prod` exists with 11 migration records and
+no candidates, post_log or scope_history rows.
 
 Creates the empty `benivo_prod` schema only. No data is copied;
 `candidates`, `post_log` and `scope_history` stay empty. Nothing switches to
@@ -128,13 +146,12 @@ by the new schema. Rollback, if needed and approved:
    (fetched with `git show` as above). **Without it, every in-scope
    candidate looks new relative to `BENIVO_GO_LIVE_AT` and the whole backlog
    is auto-posted.** `candidates` and `post_log` stay empty.
-2. Add the Benivo-confirmed Production hosts to
-   `BENIVO_ENVIRONMENT_HOSTS[ENV_PRODUCTION]` (reviewed code change).
-3. Separate Production `.env`: `DB_SCHEMA=benivo_prod`, Production Benivo
-   URLs and credentials, its own report webhook, `BENIVO_GO_LIVE_AT` /
+2. Separate Production `.env`: `DB_SCHEMA=benivo_prod`, the five Production
+   Benivo URLs above, Production credentials (pending), its own report webhook, `BENIVO_GO_LIVE_AT` /
    `BENIVO_ENRICHMENT_RETRY_SINCE` / `HIBOB_RECONCILIATION_GO_LIVE_AT` at the
    cutover time, Agency flag off, `BENIVO_DRY_RUN=true`.
-4. `python scripts/migrate.py --check` (prints `Database schema: benivo_prod`,
+3. `python scripts/migrate.py --check` (prints `Database schema: benivo_prod`,
    0 pending), then dry-run `python -m app.main run` and review the report.
+4. `python scripts/check_cutover_status.py` shows all five endpoints `PROD`.
 5. Validate the Production office IDs and policies from Production RefData
    before setting `BENIVO_DRY_RUN=false`.

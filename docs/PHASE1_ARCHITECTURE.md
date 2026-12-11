@@ -193,10 +193,10 @@ confirmed UAT values.
 `.env` change** (these five URLs plus `BENIVO_CLIENT_ID`/`BENIVO_CLIENT_SECRET`)
 -- no Python source code should need to change.
 
-Production endpoint values are **not yet confirmed** as of 2026-08-21. Do
-not guess them -- get them confirmed by Benivo (their GitBook, once
-available, or a direct confirmation email the same way the UAT endpoints
-were confirmed) before ever setting them in a production `.env`.
+Production endpoints were confirmed by Benivo (Andrew Spencer, 2026-12):
+the UAT URLs without `.uat` (`externalapi.benivo.com`, `hubapi.benivo.com`).
+They are accepted only with `DB_SCHEMA=benivo_prod`; see
+`docs/PRODUCTION_SCHEMA_ISOLATION.md` for the full URL table.
 
 ---
 
