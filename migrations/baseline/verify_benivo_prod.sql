@@ -20,6 +20,9 @@ UNION ALL
     SELECT table_name, column_name, data_type, character_maximum_length, is_nullable, column_default FROM cols WHERE table_schema = 'benivo') b);
 
 -- 2. Constraint, index, trigger and function differences (definitions with schema normalised).
+--    Expected: index ux_benivo_post_terminal_application_action once per
+--    side -- equivalent predicate, different deparse (see
+--    docs/PRODUCTION_SCHEMA_ISOLATION.md). Any other row is a real difference.
 WITH defs AS (
     SELECT n.nspname AS schema, 'constraint' AS kind, t.relname || '.' || con.conname AS name,
            replace(pg_get_constraintdef(con.oid), n.nspname || '.', '') AS def

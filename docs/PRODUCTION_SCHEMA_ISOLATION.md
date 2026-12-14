@@ -139,19 +139,23 @@ The running UAT code (master) schema-qualifies `benivo.` and is unaffected
 by the new schema. Rollback, if needed and approved:
 `psql -X -c 'DROP SCHEMA benivo_prod CASCADE'` (touches only `benivo_prod`).
 
-## Cutover procedure (later; each DB step needs explicit approval)
+### Known, expected verify difference: `ux_benivo_post_terminal_application_action`
 
-1. Pause UAT automation, then run
-   `psql -X -v ON_ERROR_STOP=1 -f migrations/baseline/benivo_prod_copy_scope_history.sql`
-   (fetched with `git show` as above). **Without it, every in-scope
-   candidate looks new relative to `BENIVO_GO_LIVE_AT` and the whole backlog
-   is auto-posted.** `candidates` and `post_log` stay empty.
-2. Separate Production `.env`: `DB_SCHEMA=benivo_prod`, the five Production
-   Benivo URLs above, Production credentials (pending), its own report webhook, `BENIVO_GO_LIVE_AT` /
-   `BENIVO_ENRICHMENT_RETRY_SINCE` / `HIBOB_RECONCILIATION_GO_LIVE_AT` at the
-   cutover time, Agency flag off, `BENIVO_DRY_RUN=true`.
-3. `python scripts/migrate.py --check` (prints `Database schema: benivo_prod`,
-   0 pending), then dry-run `python -m app.main run` and review the report.
-4. `python scripts/check_cutover_status.py` shows all five endpoints `PROD`.
-5. Validate the Production office IDs and policies from Production RefData
-   before setting `BENIVO_DRY_RUN=false`.
+Section 2 of `verify_benivo_prod.sql` reports this index once on each side.
+This is a deparse artifact, not a structural difference. `benivo` was
+created from `status IN ('SUCCESS', 'ALREADY_EXISTS')` (migration 0011),
+which PostgreSQL stores as `= ANY ((ARRAY['SUCCESS'::varchar, ...])::text[])`.
+`benivo_prod` was created from that deparsed text, which re-parses to
+`= ANY (ARRAY[('SUCCESS'::varchar)::text, ...])`. Columns, uniqueness,
+validity and the `action <> 'UPDATE_BOB_DATES'` clause are identical.
+Checked read-only on 2026-12-14: both predicates evaluated over all 876
+`benivo.post_log` rows plus NULL, case and whitespace edge cases gave
+0 disagreements. No `ON CONFLICT` targets `post_log`. No change to
+`benivo_prod` is needed.
+
+## Cutover procedure
+
+See [PRODUCTION_DEPLOYMENT.md](PRODUCTION_DEPLOYMENT.md): separate
+checkout, env file and systemd units, read-only pre-flight
+(`scripts/validate_environment_refdata.py`), the `scope_history` copy, and
+dry run / canary / enable.
