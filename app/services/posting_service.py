@@ -694,7 +694,15 @@ def post_single_candidate(
             case_id,
         )
     else:
-        case_patch_result = benivo_client.update_case(access_token, case_payload)
+        try:
+            case_patch_result = benivo_client.update_case(access_token, case_payload)
+        except Exception as exc:  # isolate: create-user already succeeded (timeout, connection, non-JSON body)
+            case_patch_result = {
+                "success": False,
+                "status_code": None,
+                "raw_response": None,
+                "error": f"Case PATCH raised {type(exc).__name__}.",
+            }
 
         if not case_patch_result["success"]:
             logger.error(

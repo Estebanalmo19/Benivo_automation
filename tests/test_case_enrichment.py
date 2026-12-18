@@ -733,3 +733,99 @@ def test_case_patch_skipped_when_nothing_resolves_and_enrichment_still_runs(recr
     assert mock_patch.call_count == 1
     assert "contactRolesByType" in mock_patch.call_args_list[0].kwargs["json"]["data"]
     assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# Post-create UPDATE_CASE raising (timeout / connection / non-JSON body)
+# ---------------------------------------------------------------------------
+
+def _malformed_json_response():
+    response = MagicMock(status_code=200, content=b"<html>")
+    response.json.side_effect = json.JSONDecodeError("Expecting value", "<html>", 0)
+    return response
+
+
+def _update_case_raises(name):
+    return {
+        "timeout": lambda: requests.Timeout("read timed out"),
+        "connection_error": lambda: requests.ConnectionError("connection reset"),
+        "malformed_json": _malformed_json_response,
+    }[name]()
+
+
+@pytest.mark.parametrize("name, expected_error", [
+    ("timeout", "Case PATCH raised Timeout."),
+    ("connection_error", "Case PATCH raised ConnectionError."),
+    ("malformed_json", "Case PATCH raised JSONDecodeError."),
+])
+def test_update_case_exception_keeps_create_success_and_runs_enrichment(
+    recruiter_on, agency_on, recruiter_read_back, name, expected_error
+):
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency="Randstad Romania")
+    result, mock_post, mock_patch = _run(
+        _candidate(agency_name="Randstad Romania"),
+        [_update_case_raises(name), _response(204), _response(204)],
+        _post_side_effect(),
+    )
+
+    assert result["outcome"] == "success"
+    assert result["benivo_user_id"] == 607336
+    assert result["benivo_assignment_id"] == CASE_ID
+    assert result["error_message"] is None
+    assert result["case_update"]["success"] is False
+    assert result["case_update"]["status_code"] is None
+    assert result["case_update"]["response_payload"] is None
+    assert result["case_update"]["error_message"] == expected_error
+    assert "jane@example.com" not in expected_error and "fake-token" not in expected_error
+    assert mock_post.call_count == 2  # lookup + create-user only
+    assert mock_patch.call_count == 3  # UPDATE_CASE, Recruiter, Agency still attempted
+    assert _enrichment(result, "UPDATE_CASE_RECRUITER")["success"] is True
+    assert _enrichment(result, "UPDATE_CASE_AGENCY")["success"] is True
+
+
+def test_update_case_exception_is_audited_failed_and_candidate_stays_posted(recruiter_on, agency_on, recruiter_read_back):
+    recruiter_read_back.return_value = _case_get_response([MATCHING_RECRUITER_ROLE], agency="Randstad Romania")
+    result, _, _ = _run(
+        _candidate(agency_name="Randstad Romania"),
+        [requests.Timeout("read timed out"), _response(204), _response(204)],
+        _post_side_effect(),
+    )
+    cursor = MagicMock()
+
+    with patch("app.services.posting_service.transaction", return_value=_FakeTransaction(cursor)):
+        posting.record_post_result(_candidate(agency_name="Randstad Romania"), result, run_id="run-1")
+
+    inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO post_log" in c.args[0]]
+    assert [(p[4], p[5]) for p in inserts] == [
+        ("CREATE_USER", "SUCCESS"),
+        ("UPDATE_CASE", "FAILED"),
+        ("UPDATE_CASE_RECRUITER", "SUCCESS"),
+        ("UPDATE_CASE_AGENCY", "SUCCESS"),
+    ]
+    create_row, case_row = inserts[0], inserts[1]
+    assert create_row[9] == 607336 and create_row[10] == CASE_ID  # Benivo IDs preserved
+    assert case_row[10] == CASE_ID
+    assert "Case PATCH raised Timeout." in case_row
+
+    update_sql, update_params = cursor.execute.call_args_list[-1].args
+    assert "UPDATE candidates" in update_sql
+    assert update_params[0] == "POSTED"
+
+
+def test_update_case_exception_does_not_stop_remaining_candidates(monkeypatch):
+    monkeypatch.setattr(benivo_client, "get_access_token", lambda: "fake-token")
+    monkeypatch.setattr(benivo_client, "get_refdata", lambda token: REFDATA)
+    post_responses = [_lookup_not_found(), _create_ok(), _lookup_not_found(), _create_ok()]
+    patch_responses = [requests.Timeout("read timed out"), _response(204)]
+
+    with patch(BENIVO_POST, side_effect=post_responses) as mock_post, \
+         patch(BENIVO_PATCH, side_effect=patch_responses) as mock_patch:
+        results = posting.post_candidates(
+            [_candidate(application_eid="APP-1"), _candidate(application_eid="APP-2")], dry_run=False
+        )
+
+    assert [r["outcome"] for r in results] == ["success", "success"]
+    assert results[0]["case_update"]["success"] is False
+    assert results[1]["case_update"]["success"] is True
+    assert mock_post.call_count == 4
+    assert mock_patch.call_count == 2
