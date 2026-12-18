@@ -7,6 +7,7 @@ single-candidate test script.
 """
 
 import json
+import re
 from typing import Any, Dict, Optional
 
 import requests
@@ -94,42 +95,117 @@ def get_refdata(access_token: str) -> Dict[str, Any]:
     return payload.get("data", {})
 
 
+def _redact(text: str, email: str) -> str:
+    """Strip the looked-up email from a Benivo-provided message before it is logged/persisted."""
+    if email:
+        text = re.sub(re.escape(email), "<email>", text, flags=re.IGNORECASE)
+    return text[:200]
+
+
 def find_user_by_email(access_token: str, email: str) -> Dict[str, Any]:
-    response = requests.post(
-        USER_ASSIGNMENT_URL,
-        headers=_get_headers(access_token),
-        json={"email": email},
-        timeout=REQUEST_TIMEOUT_SECONDS,
-    )
+    """
+    Duplicate check before create-user. Fails closed: lookup_ok is True only
+    for an unambiguous answer, and found=False is meaningful ONLY when
+    lookup_ok is True -- the caller must never treat a failed lookup as
+    "user does not exist" (posting_service.post_single_candidate()).
 
-    body = response.json() if response.content else {}
-    found = False
-    benivo_user_id = None
-    benivo_assignment_id = None
+    Confirmed in Production (2026-12): a nonexistent user returns HTTP 200,
+    hasError false, data {user: null, assignments: []}. Exactly that shape
+    (user null/absent, assignments null/absent/empty) is "not found".
 
-    if response.status_code == 200 and body.get("hasError") is not True:
-        data = body.get("data") or {}
-        user = data.get("user") if isinstance(data, dict) else None
-
-        if isinstance(user, dict) and (user.get("email") or "").lower() == email.lower():
-            found = True
-            benivo_user_id = user.get("benivoId") or user.get("benivoID") or user.get("BenivoID")
-
-        assignments = data.get("assignments") if isinstance(data, dict) else None
-
-        if isinstance(assignments, list) and assignments:
-            first_assignment = assignments[0]
-
-            if isinstance(first_assignment, dict):
-                benivo_assignment_id = first_assignment.get("assignmentId") or first_assignment.get("assignmentID")
-
-    return {
-        "found": found,
-        "status_code": response.status_code,
-        "benivo_user_id": benivo_user_id,
-        "benivo_assignment_id": benivo_assignment_id,
-        "raw_response": body,
+    lookup_ok=False (error set) for: transport errors/timeouts, non-200,
+    empty or non-JSON body, non-object body, hasError=true, missing/non-
+    object data, a user object whose email does not match, or no user but
+    assignments present. Never raises for these. error carries the HTTP
+    status and Benivo's description (email redacted) only -- never the
+    token or raw body.
+    """
+    result: Dict[str, Any] = {
+        "lookup_ok": False,
+        "found": False,
+        "status_code": None,
+        "benivo_user_id": None,
+        "benivo_assignment_id": None,
+        "raw_response": None,
+        "error": None,
     }
+
+    try:
+        response = requests.post(
+            USER_ASSIGNMENT_URL,
+            headers=_get_headers(access_token),
+            json={"email": email},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as exc:
+        result["error"] = f"User lookup request failed ({type(exc).__name__})."
+        return result
+
+    status_code = response.status_code
+    result["status_code"] = status_code
+
+    if not response.content:
+        result["error"] = f"HTTP {status_code}: user lookup returned an empty body."
+        return result
+
+    try:
+        body = response.json()
+    except ValueError:
+        result["error"] = f"HTTP {status_code}: user lookup response body is not valid JSON."
+        return result
+
+    if not isinstance(body, dict):
+        result["error"] = f"HTTP {status_code}: unexpected user lookup response shape."
+        return result
+
+    if status_code != 200 or body.get("hasError") is True:
+        message = body.get("message")
+        description = message.get("description") if isinstance(message, dict) else message
+        detail = _redact(str(description), email) if description else "user lookup failed"
+        result["error"] = f"HTTP {status_code}: {detail}"
+        return result
+
+    data = body.get("data")
+
+    if not isinstance(data, dict):
+        result["error"] = f"HTTP {status_code}: user lookup response has no data object."
+        return result
+
+    user = data.get("user")
+    assignments = data.get("assignments")
+
+    if assignments is not None and not isinstance(assignments, list):
+        result["error"] = f"HTTP {status_code}: user lookup assignments is not a list."
+        return result
+
+    if user is None:
+        if assignments:
+            result["error"] = f"HTTP {status_code}: ambiguous user lookup (no user but assignments present)."
+            return result
+
+        result["lookup_ok"] = True
+        result["raw_response"] = body
+        return result
+
+    if not isinstance(user, dict):
+        result["error"] = f"HTTP {status_code}: user lookup user is not an object."
+        return result
+
+    user_email = user.get("email")
+
+    if not isinstance(user_email, str) or user_email.strip().lower() != (email or "").strip().lower():
+        result["error"] = f"HTTP {status_code}: ambiguous user lookup (returned user email does not match)."
+        return result
+
+    result["lookup_ok"] = True
+    result["found"] = True
+    result["raw_response"] = body
+    result["benivo_user_id"] = user.get("benivoId") or user.get("benivoID") or user.get("BenivoID")
+
+    if assignments and isinstance(assignments[0], dict):
+        result["benivo_assignment_id"] = assignments[0].get("assignmentId") or assignments[0].get("assignmentID")
+
+    return result
 
 
 def get_user_assignments(access_token: str, email: str) -> Dict[str, Any]:
@@ -138,8 +214,9 @@ def get_user_assignments(access_token: str, email: str) -> Dict[str, Any]:
     (POST-shaped, but a lookup -- it creates/changes nothing), returning the
     FULL assignments list instead of only assignments[0]. Used by
     bob_reconciliation_service to read the live startDateOfAssignment/
-    endDateOfAssignment of a specific case. find_user_by_email() is
-    deliberately left untouched so posting behavior cannot change.
+    endDateOfAssignment of a specific case. Kept separate from
+    find_user_by_email() so reconciliation reads cannot change posting
+    behavior.
 
     error never contains the access token. It carries the HTTP status and
     Benivo's own error description only -- not the raw body, which may

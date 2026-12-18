@@ -39,3 +39,8 @@ def test_resolve_iso2_fails_safely_on_unknown_country():
 def test_resolve_iso2_none_and_empty_string():
     assert country_code_service.resolve_iso2(None) is None
     assert country_code_service.resolve_iso2("") is None
+
+
+def test_resolve_iso2_mongolia():
+    assert country_code_service.resolve_iso2("Mongolia") == "MN"
+    assert country_code_service.resolve_iso2("  MONGOLIA ") == "MN"

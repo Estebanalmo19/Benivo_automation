@@ -614,8 +614,37 @@ def post_single_candidate(
             **audit_fields,
         }
 
+    # Duplicate check fails closed: create-user runs ONLY after a successful,
+    # unambiguous lookup confirming the user does not exist. Any lookup
+    # failure is a retryable FAILED (not terminal) with no create attempted.
     email = candidate.get("email")
-    lookup = benivo_client.find_user_by_email(access_token, email) if email else {"found": False}
+
+    if not email:
+        lookup = {"lookup_ok": False, "error": "No candidate email to look up in Benivo."}
+    else:
+        try:
+            lookup = benivo_client.find_user_by_email(access_token, email)
+        except Exception as exc:  # find_user_by_email() should not raise; never treat a crash as "not found"
+            lookup = {"lookup_ok": False, "error": f"User lookup raised {type(exc).__name__}."}
+
+    if not lookup.get("lookup_ok"):
+        logger.error(
+            "Benivo user lookup failed for application_eid=%s (http_status_code=%s): %s -- create-user not attempted.",
+            candidate.get("application_eid"),
+            lookup.get("status_code"),
+            lookup.get("error"),
+        )
+        return {
+            "outcome": "failed",
+            "request_payload": payload,
+            "response_payload": None,
+            "error_message": f"Duplicate check failed, create-user not attempted: {lookup.get('error')}",
+            "benivo_user_id": None,
+            "benivo_assignment_id": None,
+            "benivo_profile_url": None,
+            "status_code": lookup.get("status_code"),
+            **audit_fields,
+        }
 
     if lookup.get("found"):
         return {
@@ -841,7 +870,25 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
     results = []
 
     for candidate in candidates:
-        result = post_single_candidate(access_token, candidate, refdata, execution_timestamp)
+        try:
+            result = post_single_candidate(access_token, candidate, refdata, execution_timestamp)
+        except Exception as exc:
+            # Isolate per candidate: one unexpected error must not abort the
+            # batch (or drop the already-collected results app.main records).
+            # FAILED is retryable; the fail-closed duplicate check makes the
+            # retry safe even if create-user had actually gone through.
+            logger.exception("Posting raised for application_eid=%s.", candidate.get("application_eid"))
+            result = {
+                "outcome": "failed",
+                "request_payload": None,
+                "response_payload": None,
+                "error_message": f"Posting raised {type(exc).__name__}; retryable.",
+                "benivo_user_id": None,
+                "benivo_assignment_id": None,
+                "benivo_profile_url": None,
+                "execution_date": execution_timestamp,
+            }
+
         results.append(result)
 
     return results

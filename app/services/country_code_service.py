@@ -66,6 +66,7 @@ COUNTRY_NAME_TO_ISO2 = {
     "mali": "ML",
     "malta": "MT",
     "moldova (the republic of)": "MD",
+    "mongolia": "MN",
     "montenegro": "ME",
     "myanmar": "MM",
     "myanmar (burma)": "MM",
