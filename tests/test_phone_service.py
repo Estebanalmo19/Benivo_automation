@@ -129,3 +129,45 @@ def test_select_best_phone_source_never_invents_country_code():
 
     signature = inspect.signature(select_best_phone_source)
     assert list(signature.parameters) == ["mobile", "home_phone", "work_phone"]
+
+
+# --- Structural E.164 (Production incident 2026-12, application_eid=pKahHzwW) ---
+# Jobvite mobile "+973 <13 digits>" normalized to a 16-digit value that
+# Benivo rejected with HTTP 400 "Invalid phone number". All numbers below are
+# synthetic, built in the same SHAPE (Bahrain +973 prefix + 13 digits).
+YANG_SHAPE_SYNTHETIC_MOBILE = "+973 1234567890123"  # 16 digits after "+"
+
+
+def test_normalize_phone_number_rejects_16_digit_number_in_incident_shape():
+    assert normalize_phone_number(YANG_SHAPE_SYNTHETIC_MOBILE) is None
+    assert normalize_phone_number("+9731234567890123") is None
+
+
+def test_normalize_phone_number_accepts_exactly_15_digits():
+    assert normalize_phone_number("+973123456789012") == "+973123456789012"
+    assert normalize_phone_number("+97312345678") == "+97312345678"
+
+
+def test_normalize_phone_number_rejects_zero_first_digit_even_with_nonzero_digits():
+    # Previously accepted (any non-zero digit anywhere); no country code starts with 0.
+    assert normalize_phone_number("+0447700900123") is None
+    assert normalize_phone_number("+00447700900123") is None
+
+
+def test_normalize_phone_number_never_adds_or_repairs_prefix_for_overlong_number():
+    # Not truncated, not re-prefixed, not split -- omitted entirely.
+    assert normalize_phone_number("+1 2345678901234567") is None
+
+
+def test_select_best_phone_source_skips_overlong_mobile_for_valid_home_phone():
+    result = select_best_phone_source(YANG_SHAPE_SYNTHETIC_MOBILE, "+97312345678", None)
+    assert result == "+97312345678"
+
+
+def test_select_best_phone_source_overlong_mobile_falls_through_to_work_phone():
+    result = select_best_phone_source(YANG_SHAPE_SYNTHETIC_MOBILE, "", "+447700900123")
+    assert result == "+447700900123"
+
+
+def test_select_best_phone_source_overlong_mobile_with_no_alternative_is_none():
+    assert select_best_phone_source(YANG_SHAPE_SYNTHETIC_MOBILE, None, None) is None

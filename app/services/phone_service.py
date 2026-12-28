@@ -28,6 +28,16 @@ requires at least one non-zero digit, not merely "one or more digits" --
 "+0000000000" (Benivo's own doc example, notably ALSO all zeros) and
 "+639763463233" are structurally different in exactly this one respect.
 
+STRUCTURAL E.164 (Production incident 2026-12, application_eid=pKahHzwW):
+Jobvite mobile "+973 8619868385806" normalized to "+9738619868385806" -- 16
+digits -- which the earlier "+, digits, at least one non-zero" rule
+accepted, and Benivo rejected Create User 22 times with HTTP 400 "Invalid
+phone number". E.164 caps a number at 15 digits and a country code never
+starts with 0, so INTERNATIONAL_PHONE_PATTERN now requires: a leading "+",
+a non-zero first digit, and at most 15 digits in total. This is a
+structural check only -- it never infers, adds, or "repairs" a country
+prefix, and a value that fails it is omitted from the payload entirely.
+
 PHONE SOURCE SELECTION (same 2026-09-23 investigation): `mobile` is not
 always where the real number lives -- pQAYmzwO had mobile="0000000" while
 raw_payload.homePhone held the real "+639763463233". See
@@ -59,14 +69,15 @@ logger = logging.getLogger(__name__)
 # which reuses this string verbatim rather than a hand-copied equivalent.
 SEPARATOR_CHARS_PATTERN = r"[ ()-]"
 
-# The only accepted final shape: a leading "+", then only digits, with at
-# least one of them non-zero (rejects the "0000000"/"+0000000" placeholder
-# shape -- see the module docstring). [0-9] rather than \d deliberately --
+# The only accepted final shape (structural E.164): a leading "+", a
+# non-zero first digit (no country code starts with 0 -- this also rejects
+# the "0000000"/"+0000000" placeholder shape, see the module docstring),
+# then digits only, 15 digits at most in total. [0-9] rather than \d deliberately --
 # \d in Python's default (Unicode) mode would also accept non-ASCII decimal
 # digit characters, which a real E.164-style number never contains; [0-9]
 # is also the form Postgres's regexp `~` operator expects. Reused verbatim
 # by synchronization_service.PHONE_SOURCE_SELECTION_SQL -- see above.
-INTERNATIONAL_PHONE_PATTERN = r"^\+[0-9]*[1-9][0-9]*$"
+INTERNATIONAL_PHONE_PATTERN = r"^\+[1-9][0-9]{0,14}$"
 
 _SEPARATORS_TO_STRIP = re.compile(SEPARATOR_CHARS_PATTERN)
 _INTERNATIONAL_PHONE_PATTERN = re.compile(INTERNATIONAL_PHONE_PATTERN)
@@ -76,8 +87,9 @@ def normalize_phone_number(raw_phone: Optional[str]) -> Optional[str]:
     """
     Returns a cleaned "+<digits>" string, or None (omit from payload) if the
     value is blank, doesn't already look like an international number after
-    removing harmless separators, or is an all-zero placeholder ("0000000",
-    "+0000000", ...). Never derives or guesses a country code -- a bare
+    removing harmless separators, is an all-zero placeholder ("0000000",
+    "+0000000", ...), starts with a zero country digit, or has more than the
+    15 digits E.164 allows. Never derives or guesses a country code -- a bare
     national/local number always resolves to None.
     """
     if not raw_phone:
@@ -94,7 +106,7 @@ def normalize_phone_number(raw_phone: Optional[str]) -> Optional[str]:
         return cleaned
 
     logger.info(
-        "Jobvite phone value does not resolve to a safe, non-placeholder international format -- omitting from Benivo Create User payload rather than guessing a country code."
+        "Jobvite phone value does not resolve to a structurally valid E.164 number -- omitting from Benivo Create User payload rather than guessing a country code."
     )
     return None
 

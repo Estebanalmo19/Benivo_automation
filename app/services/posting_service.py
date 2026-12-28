@@ -31,7 +31,7 @@ from app.repositories.candidate_repository import (
     get_source_workflow_state,
 )
 from app.repositories.post_log_repository import get_terminal_post_log_application_eids, insert_post_log_row
-from app.services import case_enrichment_service
+from app.services import case_enrichment_service, posting_failure_service
 from app.services.approved_batch_service import select_approved_batch_candidates
 from app.services.country_code_service import resolve_iso2 as resolve_country_iso2
 from app.services.gender_service import resolve_gender
@@ -557,11 +557,76 @@ def sync_agency(access_token: str, candidate: Dict[str, Any], case_id: Any) -> O
     )
 
 
+def _lookup_existing_user(access_token: str, email: Optional[str]) -> Dict[str, Any]:
+    """find_user_by_email(), fail closed: a missing email or a raised exception is lookup_ok=False, never "not found"."""
+    if not email:
+        return {"lookup_ok": False, "error": "No candidate email to look up in Benivo."}
+
+    try:
+        return benivo_client.find_user_by_email(access_token, email)
+    except Exception as exc:  # find_user_by_email() should not raise; never treat a crash as "not found"
+        return {"lookup_ok": False, "error": f"User lookup raised {type(exc).__name__}."}
+
+
+def _failed_create_attempt(
+    payload: Dict[str, Any], create_result: Dict[str, Any], audit_fields: Dict[str, Any]
+) -> Dict[str, Any]:
+    """A failed create-user call in post_single_candidate()'s result shape -- the exact request sent and response received."""
+    return {
+        "outcome": "failed",
+        "request_payload": payload,
+        "response_payload": create_result.get("raw_response"),
+        "error_message": create_result.get("error"),
+        "benivo_user_id": None,
+        "benivo_assignment_id": None,
+        "benivo_profile_url": None,
+        "status_code": create_result.get("status_code"),
+        **audit_fields,
+    }
+
+
+def _duplicate_check_failed(
+    candidate: Dict[str, Any], payload: Dict[str, Any], lookup: Dict[str, Any], audit_fields: Dict[str, Any], context: str = ""
+) -> Dict[str, Any]:
+    logger.error(
+        "Benivo user lookup failed for application_eid=%s (http_status_code=%s): %s -- create-user not attempted%s.",
+        candidate.get("application_eid"),
+        lookup.get("status_code"),
+        lookup.get("error"),
+        context,
+    )
+    return {
+        "outcome": "failed",
+        "request_payload": payload,
+        "response_payload": None,
+        "error_message": f"{posting_failure_service.DUPLICATE_CHECK_FAILED_PREFIX}{context}: {lookup.get('error')}",
+        "benivo_user_id": None,
+        "benivo_assignment_id": None,
+        "benivo_profile_url": None,
+        "status_code": lookup.get("status_code"),
+        **audit_fields,
+    }
+
+
+def _already_exists(payload: Dict[str, Any], lookup: Dict[str, Any], audit_fields: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "outcome": "already_exists",
+        "request_payload": payload,
+        "response_payload": lookup.get("raw_response"),
+        "error_message": None,
+        "benivo_user_id": lookup.get("benivo_user_id"),
+        "benivo_assignment_id": lookup.get("benivo_assignment_id"),
+        "benivo_profile_url": None,
+        **audit_fields,
+    }
+
+
 def post_single_candidate(
     access_token: str,
     candidate: Dict[str, Any],
     refdata: Dict[str, Any],
     execution_timestamp: datetime,
+    latest_attempt_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     One real Benivo attempt for one candidate: create-user, then (only on a
@@ -571,6 +636,22 @@ def post_single_candidate(
 
     execution_timestamp must be the single value generated once by the
     calling run (see post_candidates()) -- never datetime.now() per call.
+
+    latest_attempt_rows: this candidate's CREATE_USER rows from its most
+    recent attempted run (post_log_repository.
+    get_latest_create_user_attempt_rows()). When they show a permanent
+    Benivo rejection of exactly this payload, outcome is "suppressed": no
+    Benivo call is made and nothing is recorded -- see
+    posting_failure_service.should_suppress_attempt().
+
+    Controlled phone retry (2026-12 incident): if create-user is rejected
+    with HTTP 400 whose ONLY message is "Invalid phone number", the payload
+    is resent ONCE without the optional phoneNumber -- but only after a
+    fresh, successful duplicate check confirms the user still does not
+    exist. Never for any other or ambiguous failure (exception, timeout,
+    5xx, unexpected body). The rejected attempt is returned in
+    "prior_attempts" and audited as its own FAILED row (record_post_result()),
+    so the real request/response evidence of both calls is preserved.
     """
     office = resolve_office(candidate, refdata)
 
@@ -587,7 +668,7 @@ def post_single_candidate(
             "request_payload": None,
             "response_payload": None,
             "error_message": (
-                f"Could not resolve Benivo officeId for workplace={candidate.get('workplace')!r}, "
+                f"{posting_failure_service.OFFICE_UNRESOLVED_PREFIX} for workplace={candidate.get('workplace')!r}, "
                 f"host_city={candidate.get('host_city')!r}, host_country={candidate.get('host_country')!r}."
             ),
             "benivo_user_id": None,
@@ -604,7 +685,7 @@ def post_single_candidate(
             "request_payload": payload,
             "response_payload": None,
             "error_message": (
-                f"Payload invalid before sending to Benivo -- likely no confirmed population_api_value for "
+                f"{posting_failure_service.PAYLOAD_INVALID_PREFIX} -- likely no confirmed population_api_value for "
                 f"dealer_shuffler={candidate.get('dealer_shuffler')!r}, is_vip={candidate.get('is_vip')!r}. "
                 f"Not attempting create-user with an unconfirmed/guessed value."
             ),
@@ -614,64 +695,76 @@ def post_single_candidate(
             **audit_fields,
         }
 
+    if config.benivo_suppress_repeated_permanent_failures() and posting_failure_service.should_suppress_attempt(
+        payload, latest_attempt_rows
+    ):
+        logger.warning(
+            "Create User NOT resent for application_eid=%s: Benivo permanently rejected this identical payload in the "
+            "latest attempted run. It is retried automatically once the source data (and so the payload) changes.",
+            candidate.get("application_eid"),
+        )
+        return {"outcome": "suppressed", **audit_fields}
+
     # Duplicate check fails closed: create-user runs ONLY after a successful,
     # unambiguous lookup confirming the user does not exist. Any lookup
     # failure is a retryable FAILED (not terminal) with no create attempted.
     email = candidate.get("email")
-
-    if not email:
-        lookup = {"lookup_ok": False, "error": "No candidate email to look up in Benivo."}
-    else:
-        try:
-            lookup = benivo_client.find_user_by_email(access_token, email)
-        except Exception as exc:  # find_user_by_email() should not raise; never treat a crash as "not found"
-            lookup = {"lookup_ok": False, "error": f"User lookup raised {type(exc).__name__}."}
+    lookup = _lookup_existing_user(access_token, email)
 
     if not lookup.get("lookup_ok"):
-        logger.error(
-            "Benivo user lookup failed for application_eid=%s (http_status_code=%s): %s -- create-user not attempted.",
-            candidate.get("application_eid"),
-            lookup.get("status_code"),
-            lookup.get("error"),
-        )
-        return {
-            "outcome": "failed",
-            "request_payload": payload,
-            "response_payload": None,
-            "error_message": f"Duplicate check failed, create-user not attempted: {lookup.get('error')}",
-            "benivo_user_id": None,
-            "benivo_assignment_id": None,
-            "benivo_profile_url": None,
-            "status_code": lookup.get("status_code"),
-            **audit_fields,
-        }
+        return _duplicate_check_failed(candidate, payload, lookup, audit_fields)
 
     if lookup.get("found"):
-        return {
-            "outcome": "already_exists",
-            "request_payload": payload,
-            "response_payload": lookup.get("raw_response"),
-            "error_message": None,
-            "benivo_user_id": lookup.get("benivo_user_id"),
-            "benivo_assignment_id": lookup.get("benivo_assignment_id"),
-            "benivo_profile_url": None,
-            **audit_fields,
-        }
+        return _already_exists(payload, lookup, audit_fields)
 
     create_result = benivo_client.create_user(access_token, payload)
+    prior_attempts: List[Dict[str, Any]] = []
+
+    if (
+        not create_result["success"]
+        and posting_failure_service.PHONE_NUMBER_FIELD in payload
+        and posting_failure_service.is_phone_only_rejection(create_result.get("status_code"), create_result.get("raw_response"))
+    ):
+        prior_attempts.append(_failed_create_attempt(payload, create_result, audit_fields))
+        payload = {key: value for key, value in payload.items() if key != posting_failure_service.PHONE_NUMBER_FIELD}
+        logger.warning(
+            "Create User for application_eid=%s rejected with HTTP 400 'Invalid phone number' only -- re-checking "
+            "duplicates, then retrying once without the optional phoneNumber.",
+            candidate.get("application_eid"),
+        )
+
+        recheck = _lookup_existing_user(access_token, email)
+
+        if not recheck.get("lookup_ok"):
+            result = _duplicate_check_failed(
+                candidate, payload, recheck, audit_fields, context=" (phone-free retry after Invalid phone number)"
+            )
+            return {**result, "prior_attempts": prior_attempts}
+
+        if recheck.get("found"):
+            return {**_already_exists(payload, recheck, audit_fields), "prior_attempts": prior_attempts}
+
+        try:
+            create_result = benivo_client.create_user(access_token, payload)
+        except Exception as exc:  # ambiguous: never retried again in this run; next run re-checks duplicates first
+            logger.exception("Phone-free Create User retry raised for application_eid=%s.", candidate.get("application_eid"))
+            return {
+                "outcome": "failed",
+                "request_payload": payload,
+                "response_payload": None,
+                "error_message": (
+                    f"{posting_failure_service.POSTING_RAISED_PREFIX} {type(exc).__name__} during the phone-free "
+                    "Create User retry; outcome unknown, retryable after a duplicate check."
+                ),
+                "benivo_user_id": None,
+                "benivo_assignment_id": None,
+                "benivo_profile_url": None,
+                "prior_attempts": prior_attempts,
+                **audit_fields,
+            }
 
     if not create_result["success"]:
-        return {
-            "outcome": "failed",
-            "request_payload": payload,
-            "response_payload": create_result.get("raw_response"),
-            "error_message": create_result.get("error"),
-            "benivo_user_id": None,
-            "benivo_assignment_id": None,
-            "benivo_profile_url": None,
-            "status_code": create_result.get("status_code"),
-            **audit_fields,
-        }
+        return {**_failed_create_attempt(payload, create_result, audit_fields), "prior_attempts": prior_attempts}
 
     created = create_result["created"]
     case_id = created.get("assignmentId")
@@ -761,6 +854,7 @@ def post_single_candidate(
         "status_code": create_result.get("status_code"),
         "case_update": case_update,
         "enrichment_updates": enrichment_updates,
+        "prior_attempts": prior_attempts,
         **audit_fields,
     }
 
@@ -874,12 +968,19 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
 
     access_token = benivo_client.get_access_token()
     refdata = benivo_client.get_refdata(access_token)
+    latest_attempts = _latest_create_user_attempts(candidates)
 
     results = []
 
     for candidate in candidates:
         try:
-            result = post_single_candidate(access_token, candidate, refdata, execution_timestamp)
+            result = post_single_candidate(
+                access_token,
+                candidate,
+                refdata,
+                execution_timestamp,
+                latest_attempt_rows=latest_attempts.get(candidate.get("application_eid")),
+            )
         except Exception as exc:
             # Isolate per candidate: one unexpected error must not abort the
             # batch (or drop the already-collected results app.main records).
@@ -890,7 +991,7 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
                 "outcome": "failed",
                 "request_payload": None,
                 "response_payload": None,
-                "error_message": f"Posting raised {type(exc).__name__}; retryable.",
+                "error_message": f"{posting_failure_service.POSTING_RAISED_PREFIX} {type(exc).__name__}; retryable.",
                 "benivo_user_id": None,
                 "benivo_assignment_id": None,
                 "benivo_profile_url": None,
@@ -900,6 +1001,24 @@ def post_candidates(candidates: List[Dict[str, Any]], dry_run: bool) -> List[Dic
         results.append(result)
 
     return results
+
+
+def _latest_create_user_attempts(candidates: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Suppression input for the whole batch in one query. Fails OPEN: if it
+    cannot be read, nothing is suppressed (the fail-closed duplicate check
+    still protects every create-user) rather than blocking all posting.
+    """
+    if not config.benivo_suppress_repeated_permanent_failures():
+        return {}
+
+    eids = [c.get("application_eid") for c in candidates if c.get("application_eid")]
+
+    try:
+        return post_log_repository.get_latest_create_user_attempt_rows(eids)
+    except Exception:
+        logger.exception("Could not read previous Create User attempts; repeated-failure suppression is off for this run.")
+        return {}
 
 
 def build_post_log_insert(run_id: str, candidate: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1042,6 +1161,10 @@ def record_post_result(candidate: Dict[str, Any], result: Dict[str, Any], run_id
     post_log_row = build_post_log_insert(run_id, candidate, result)
     candidate_status = _candidate_status_from_post_log_status(post_log_row["status"])
     application_eid = post_log_row["application_eid"]
+    # Earlier create-user calls of the same attempt (the phone-only rejection
+    # before the phone-free retry): FAILED rows written BEFORE the final row,
+    # so posted_at/id order matches call order.
+    prior_attempt_rows = [build_post_log_insert(run_id, candidate, attempt) for attempt in result.get("prior_attempts") or []]
 
     case_update = result.get("case_update")
     case_update_row = build_case_update_post_log_insert(run_id, candidate, case_update) if case_update else None
@@ -1051,6 +1174,9 @@ def record_post_result(candidate: Dict[str, Any], result: Dict[str, Any], run_id
 
     try:
         with transaction() as cur:
+            for prior_attempt_row in prior_attempt_rows:
+                insert_post_log_row(cur, prior_attempt_row)
+
             insert_post_log_row(cur, post_log_row)
 
             if case_update_row is not None:

@@ -1,7 +1,7 @@
 """Read/write access to candidates. No business rules here -- see app/services."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from app import config
 from app.clients.database_client import db_cursor
@@ -107,6 +107,50 @@ FULL_REPORT_FIELDS = f"""
 """
 
 
+# The scheduled posting eligibility predicate -- the ONE definition shared by
+# get_ready_candidates() (actual selection) and
+# get_scheduled_eligible_application_eids() (reporting), so the report's
+# "Ready To Post" can never disagree with what the timer will post. See
+# get_ready_candidates()'s docstring for why each clause exists.
+SCHEDULED_ELIGIBILITY_WHERE = """
+          c.benivo_status = 'READY_TO_POST'
+          AND c.is_relocation_required = 'Yes'
+          AND c.application_eid IS NOT NULL
+          AND BTRIM(c.application_eid) <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM jv_arrise_data_schema.jobvite_applications j
+              WHERE j.application_eid = c.application_eid
+                AND j.workflow_state = %(mobility_workflow_state)s
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM post_log pl
+              WHERE pl.application_eid = c.application_eid
+                AND pl.action = %(create_user_action)s
+                AND pl.status = ANY(%(terminal_statuses)s)
+          )
+          AND (
+              %(go_live_at)s IS NULL
+              OR EXISTS (
+                  SELECT 1
+                  FROM scope_history sh
+                  WHERE sh.application_eid = c.application_eid
+                    AND sh.first_seen_in_scope_at >= %(go_live_at)s
+              )
+          )
+"""
+
+
+def _scheduled_eligibility_params() -> Dict[str, Any]:
+    return {
+        "mobility_workflow_state": MOBILITY_WORKFLOW_STATE,
+        "create_user_action": ACTION_CREATE_USER,
+        "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES),
+        "go_live_at": config.go_live_at(),
+    }
+
+
 def get_max_candidates(default: Optional[int] = None) -> int:
     return default if default is not None else config.legacy_max_candidates()
 
@@ -148,53 +192,38 @@ def get_ready_candidates(limit: Optional[int] = None) -> List[Dict[str, Any]]:
     filtering at all -- today's exact pre-go-live behavior.
     """
     max_candidates = limit if limit is not None else get_max_candidates()
-    go_live_at = config.go_live_at()
 
     query = f"""
         SELECT {READY_CANDIDATE_FIELDS}
         FROM candidates c
-        WHERE c.benivo_status = 'READY_TO_POST'
-          AND c.is_relocation_required = 'Yes'
-          AND c.application_eid IS NOT NULL
-          AND BTRIM(c.application_eid) <> ''
-          AND EXISTS (
-              SELECT 1
-              FROM jv_arrise_data_schema.jobvite_applications j
-              WHERE j.application_eid = c.application_eid
-                AND j.workflow_state = %(mobility_workflow_state)s
-          )
-          AND NOT EXISTS (
-              SELECT 1
-              FROM post_log pl
-              WHERE pl.application_eid = c.application_eid
-                AND pl.action = %(create_user_action)s
-                AND pl.status = ANY(%(terminal_statuses)s)
-          )
-          AND (
-              %(go_live_at)s IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM scope_history sh
-                  WHERE sh.application_eid = c.application_eid
-                    AND sh.first_seen_in_scope_at >= %(go_live_at)s
-              )
-          )
+        WHERE {SCHEDULED_ELIGIBILITY_WHERE}
         ORDER BY c.created_at, c.id
         LIMIT %(limit)s
     """
 
     with db_cursor() as cur:
-        cur.execute(
-            query,
-            {
-                "mobility_workflow_state": MOBILITY_WORKFLOW_STATE,
-                "create_user_action": ACTION_CREATE_USER,
-                "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES),
-                "go_live_at": go_live_at,
-                "limit": max_candidates,
-            },
-        )
+        cur.execute(query, {**_scheduled_eligibility_params(), "limit": max_candidates})
         return [dict(row) for row in cur.fetchall()]
+
+
+def get_scheduled_eligible_application_eids() -> Set[str]:
+    """
+    Every application_eid the scheduled posting run would select right now
+    (get_ready_candidates()'s exact WHERE, shared via
+    SCHEDULED_ELIGIBILITY_WHERE, without the LIMIT). Used by the report so
+    "Ready To Post" means "will be posted automatically" -- the pre-go-live
+    backlog and terminal CREATE_USER results are excluded exactly as posting
+    excludes them. Read-only.
+    """
+    query = f"""
+        SELECT c.application_eid
+        FROM candidates c
+        WHERE {SCHEDULED_ELIGIBILITY_WHERE}
+    """
+
+    with db_cursor() as cur:
+        cur.execute(query, _scheduled_eligibility_params())
+        return {row["application_eid"] for row in cur.fetchall()}
 
 
 def get_scope_history_map() -> Dict[str, datetime]:
@@ -312,6 +341,62 @@ def get_historical_batch_candidates(t0: datetime) -> List[Dict[str, Any]]:
             query,
             {
                 "t0": t0,
+                "mobility_workflow_state": MOBILITY_WORKFLOW_STATE,
+                "create_user_action": ACTION_CREATE_USER,
+                "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES),
+            },
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def get_pre_go_live_backlog_for_lookup(go_live_at: datetime) -> List[Dict[str, Any]]:
+    """
+    READ-ONLY: the READY_TO_POST candidates the schedule will never post
+    because they were not first seen in scope at/after go-live -- either
+    first seen before it or with no scope_history row at all (the same
+    "no proof it's new -> backlog" rule get_ready_candidates() applies).
+    Every other condition matches get_historical_batch_candidates(): valid
+    application_eid, relocation Yes, live Jobvite workflow re-check, no
+    terminal CREATE_USER result. Selects email ONLY because the historical
+    reconciliation must look the person up in Benivo
+    (scripts/reconcile_historical_candidates.py); the caller masks it in
+    every output.
+    """
+    query = """
+        SELECT
+            c.application_eid,
+            c.candidate_eid,
+            c.email,
+            c.benivo_status,
+            sh.first_seen_in_scope_at
+        FROM candidates c
+        LEFT JOIN scope_history sh ON sh.application_eid = c.application_eid
+        WHERE c.benivo_status = 'READY_TO_POST'
+          AND c.is_relocation_required = 'Yes'
+          AND c.application_eid IS NOT NULL
+          AND BTRIM(c.application_eid) <> ''
+          AND (sh.first_seen_in_scope_at IS NULL OR sh.first_seen_in_scope_at < %(go_live_at)s)
+          AND EXISTS (
+              SELECT 1
+              FROM jv_arrise_data_schema.jobvite_applications j
+              WHERE j.application_eid = c.application_eid
+                AND j.workflow_state = %(mobility_workflow_state)s
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM post_log pl
+              WHERE pl.application_eid = c.application_eid
+                AND pl.action = %(create_user_action)s
+                AND pl.status = ANY(%(terminal_statuses)s)
+          )
+        ORDER BY sh.first_seen_in_scope_at NULLS FIRST, c.application_eid
+    """
+
+    with db_cursor() as cur:
+        cur.execute(
+            query,
+            {
+                "go_live_at": go_live_at,
                 "mobility_workflow_state": MOBILITY_WORKFLOW_STATE,
                 "create_user_action": ACTION_CREATE_USER,
                 "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES),

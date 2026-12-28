@@ -84,21 +84,30 @@ def _select_and_post(run_id: str, force_dry_run: Optional[bool] = None):
         for preview in results:
             logger.info("Preview: %s", preview)
     else:
-        success = already_exists = failed = 0
+        success = already_exists = failed = suppressed = 0
 
         for candidate, result in zip(candidates, results):
-            posting_service.record_post_result(candidate, result, run_id=run_id)
             outcome = result.get("outcome")
+
+            # No Benivo call was made (identical payload already permanently
+            # rejected): nothing to audit, candidate status unchanged.
+            if outcome == "suppressed":
+                suppressed += 1
+                continue
+
+            posting_service.record_post_result(candidate, result, run_id=run_id)
             success += outcome == "success"
             already_exists += outcome == "already_exists"
             failed += outcome == "failed"
 
         logger.info(
-            "Posting cycle finished: %d attempt(s) recorded (success=%d, already_exists=%d, failed=%d).",
-            len(results),
+            "Posting cycle finished: %d attempt(s) recorded (success=%d, already_exists=%d, failed=%d); "
+            "%d suppressed (identical payload permanently rejected before, not resent).",
+            len(results) - suppressed,
             success,
             already_exists,
             failed,
+            suppressed,
         )
 
     return candidates, results, dry_run, posting_limit

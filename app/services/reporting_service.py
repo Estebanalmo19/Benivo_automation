@@ -31,7 +31,7 @@ from app.models.domain import (
     NO_LONGER_ELIGIBLE,
 )
 from app.repositories import candidate_repository, post_log_repository
-from app.services import mobility_scope_service, posting_service
+from app.services import mobility_scope_service, posting_failure_service, posting_service, source_health_service
 from app.services.country_code_service import resolve_iso2
 from app.services.home_country_service import (
     SOURCE_CANDIDATE_HOME_COUNTRY,
@@ -137,6 +137,22 @@ _SEMANTIC_STRING_VALUES = {
     rc.WRITE_BLOCKED: "info",
     rc.WRITE_NOT_ALLOWLISTED: "info",
     rc.WRITE_AUDIT_FAILED: "error",
+    # Employee ID results ("CONFLICT" is never overwritten in Benivo).
+    rc.EMPLOYEE_ID_ALREADY_SENT: "success",
+    rc.EMPLOYEE_ID_ALREADY_IN_BENIVO: "success",
+    rc.EMPLOYEE_ID_UPDATE_REQUIRED: "warning",
+    rc.EMPLOYEE_ID_CONFLICT: "error",
+    rc.EMPLOYEE_ID_MISSING_IN_BOB: "info",
+    # Posting failure classes / source health.
+    posting_failure_service.CLASS_PERMANENT_VALIDATION: "error",
+    posting_failure_service.CLASS_PRE_VALIDATION: "warning",
+    posting_failure_service.CLASS_RETRYABLE: "warning",
+    posting_failure_service.CLASS_AMBIGUOUS: "warning",
+    source_health_service.HEALTHY: "success",
+    source_health_service.STALE: "warning",
+    source_health_service.UNVERIFIED: "warning",
+    source_health_service.FAILING: "error",
+    source_health_service.UNAVAILABLE: "error",
 }
 
 # Boolean columns where the semantic meaning of True/False depends on the
@@ -202,6 +218,14 @@ BOB_RECONCILIATION_COLUMNS = [
     "patch_fields",
     "http_status_code",
     "write_error",
+    # HiBob Employee ID -> Benivo Case employeeId (independent of the dates).
+    "bob_employee_id",
+    "benivo_employee_id",
+    "employee_id_result",
+    "employee_id_write_status",
+    "employee_id_write_attempted",
+    "employee_id_http_status_code",
+    "employee_id_error",
     "checked_at",
 ]
 
@@ -271,6 +295,7 @@ READY_TO_POST_COLUMNS = [
     "Effective Start Date",
     "Start Date Source",
     "Payload Ready",
+    "Posting Note",
 ]
 
 # "Payload Preview" is the technical/troubleshooting sheet: every field the
@@ -355,11 +380,55 @@ POSTING_RESULTS_COLUMNS = [
     "Candidate",
     "Application EID",
     "Create User Result",
+    "Create User Calls",
+    "HTTP Status",
+    "Failure Stage",
+    "Failure Class",
+    "Failure Reason",
     "Case Update Result",
+    "Case Update HTTP Status",
     "Benivo User Id",
     "Assignment Id",
     "Execution Time",
 ]
+
+# "Outstanding Failures": one row per (application_eid, action) whose LATEST
+# post_log row is FAILED (post_log_repository.get_outstanding_failures()).
+# Attempts = consecutive failures since the last success. Reason is
+# sanitized (posting_failure_service.sanitize_error_message()).
+OUTSTANDING_FAILURES_COLUMNS = [
+    "Application EID",
+    "Candidate",
+    "Action",
+    "Benivo Status",
+    "Failure Stage",
+    "Failure Class",
+    "Retry Policy",
+    "HTTP Status",
+    "Attempts",
+    "First Failure",
+    "Last Failure",
+    "Failure Reason",
+]
+
+SOURCE_HEALTH_COLUMNS = [
+    "Source",
+    "Table",
+    "Extraction Health",
+    "Last Successful Extraction",
+    "Last Run",
+    "Last Run Status",
+    "Newest Record Change",
+    "Record Count",
+    "Warning",
+]
+
+POSTING_NOTE_SUPPRESSED = (
+    "Benivo permanently rejected this identical payload in the latest attempt -- not resent until the data changes "
+    "(see Outstanding Failures)"
+)
+POSTING_NOTE_RETRY = "Previous attempt failed ({failure_class}) -- will be retried (see Outstanding Failures)"
+POSTING_NOTE_UNKNOWN = "Previous permanent rejection -- resend decision needs live refdata (see Outstanding Failures)"
 
 # "Country Data Warnings" (formerly "Country Data Issues"/"Missing Home
 # Country") -- broader than just missing: a candidate appears here if the
@@ -483,6 +552,13 @@ def _build_bob_reconciliation_rows(run: rc.BobReconciliationRun) -> List[Dict[st
             "patch_fields": r.patch_fields,
             "http_status_code": r.http_status_code,
             "write_error": r.write_error,
+            "bob_employee_id": r.bob_employee_id,
+            "benivo_employee_id": r.benivo_employee_id,
+            "employee_id_result": r.employee_id_result,
+            "employee_id_write_status": r.employee_id_write_status,
+            "employee_id_write_attempted": r.employee_id_write_attempted,
+            "employee_id_http_status_code": r.employee_id_http_status_code,
+            "employee_id_error": r.employee_id_error,
             "checked_at": _excel_safe(r.checked_at),
         }
         for r in run.results
@@ -510,9 +586,13 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
 
     counts: Dict[str, int] = {}
     write_counts: Dict[str, int] = {}
+    employee_id_counts: Dict[str, int] = {}
+    employee_id_write_counts: Dict[str, int] = {}
     for r in run.results:
         counts[r.result] = counts.get(r.result, 0) + 1
         write_counts[r.write_status] = write_counts.get(r.write_status, 0) + 1
+        employee_id_counts[r.employee_id_result] = employee_id_counts.get(r.employee_id_result, 0) + 1
+        employee_id_write_counts[r.employee_id_write_status] = employee_id_write_counts.get(r.employee_id_write_status, 0) + 1
 
     def count_of(*codes: str) -> int:
         return sum(counts.get(code, 0) for code in codes)
@@ -534,6 +614,15 @@ def _bob_reconciliation_summary_rows(run: Optional[rc.BobReconciliationRun]) -> 
         ("Date PATCH Not Sent (write disabled/dry run)", _count_with_pct(
             write_counts.get(rc.WRITE_DISABLED, 0) + write_counts.get(rc.WRITE_DRY_RUN, 0), total)),
         ("Date PATCH Not Sent (not allowlisted)", _count_with_pct(write_counts.get(rc.WRITE_NOT_ALLOWLISTED, 0), total)),
+        ("Employee ID Already Sent / Already In Benivo", _count_with_pct(
+            employee_id_counts.get(rc.EMPLOYEE_ID_ALREADY_SENT, 0) + employee_id_counts.get(rc.EMPLOYEE_ID_ALREADY_IN_BENIVO, 0), total)),
+        ("Employee ID Update Required", _count_with_pct(employee_id_counts.get(rc.EMPLOYEE_ID_UPDATE_REQUIRED, 0), total)),
+        ("Employee ID Conflict (never overwritten)", _count_with_pct(employee_id_counts.get(rc.EMPLOYEE_ID_CONFLICT, 0), total)),
+        ("Employee ID Missing In HiBob", _count_with_pct(employee_id_counts.get(rc.EMPLOYEE_ID_MISSING_IN_BOB, 0), total)),
+        ("Employee ID Not Evaluated (no HiBob match)", _count_with_pct(employee_id_counts.get(rc.EMPLOYEE_ID_NOT_EVALUATED, 0), total)),
+        ("Employee ID PATCH Succeeded", _count_with_pct(employee_id_write_counts.get(rc.WRITE_SUCCESS, 0), total)),
+        ("Employee ID PATCH Failed", _count_with_pct(
+            employee_id_write_counts.get(rc.WRITE_FAILED, 0) + employee_id_write_counts.get(rc.WRITE_AUDIT_FAILED, 0), total)),
     ])
     return rows
 
@@ -763,6 +852,7 @@ def _build_ready_to_post_row(
     office: Optional[Dict[str, str]],
     execution_timestamp: datetime,
     payload_ready: bool,
+    posting_note: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Clean, executive-facing "Ready To Post" row. payload_ready is passed in
@@ -826,6 +916,7 @@ def _build_ready_to_post_row(
         "Effective Start Date": _excel_safe(effective_start_date),
         "Start Date Source": start_date_source,
         "Payload Ready": payload_ready,
+        "Posting Note": posting_note,
     }
 
 
@@ -963,12 +1054,30 @@ def _build_payload_preview_row(
 
 
 def _group_post_log_rows_by_candidate(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """application_eid -> action -> the LAST row (rows arrive in posted_at/id order), plus "_create_user_calls"."""
     grouped: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     for row in rows:
-        grouped.setdefault(row["application_eid"], {})[row["action"]] = row
+        actions = grouped.setdefault(row["application_eid"], {})
+        actions[row["action"]] = row
+        if row["action"] == ACTION_CREATE_USER:
+            counter = actions.setdefault("_create_user_calls", {"count": 0})
+            counter["count"] += 1
 
     return grouped
+
+
+def _failure_columns(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Stage / class / sanitized reason for a FAILED post_log row; blanks otherwise."""
+    if not row or row.get("status") != "FAILED":
+        return {"Failure Stage": None, "Failure Class": None, "Failure Reason": None}
+
+    classification = posting_failure_service.classify_failure(row.get("action"), row.get("error_message"), row.get("http_status_code"))
+    return {
+        "Failure Stage": classification.stage,
+        "Failure Class": classification.failure_class,
+        "Failure Reason": posting_failure_service.sanitize_error_message(row.get("error_message")),
+    }
 
 
 def _build_posting_results_row(
@@ -985,11 +1094,79 @@ def _build_posting_results_row(
         "Candidate": _candidate_name(candidate) or application_eid,
         "Application EID": application_eid,
         "Create User Result": create_row["status"] if create_row else NOT_ATTEMPTED,
+        # >1 only for the controlled phone-free retry (both calls audited).
+        "Create User Calls": (actions.get("_create_user_calls") or {}).get("count", 0),
+        "HTTP Status": create_row.get("http_status_code") if create_row else None,
+        **_failure_columns(create_row),
         "Case Update Result": case_row["status"] if case_row else NOT_ATTEMPTED,
+        "Case Update HTTP Status": case_row.get("http_status_code") if case_row else None,
         "Benivo User Id": create_row.get("benivo_user_id") if create_row else None,
         "Assignment Id": create_row.get("benivo_assignment_id") if create_row else None,
         "Execution Time": _excel_safe(execution_time),
     }
+
+
+def _build_outstanding_failure_row(failure: Dict[str, Any], candidates_by_eid: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    candidate = candidates_by_eid.get(failure.get("application_eid"), {})
+    classification = posting_failure_service.classify_failure(
+        failure.get("action"), failure.get("error_message"), failure.get("http_status_code")
+    )
+    return {
+        "Application EID": failure.get("application_eid"),
+        "Candidate": _candidate_name(candidate),
+        "Action": failure.get("action"),
+        "Benivo Status": candidate.get("benivo_status"),
+        "Failure Stage": classification.stage,
+        "Failure Class": classification.failure_class,
+        "Retry Policy": classification.retry_policy,
+        "HTTP Status": failure.get("http_status_code"),
+        "Attempts": failure.get("attempt_count"),
+        "First Failure": _excel_safe(failure.get("first_failure_at")),
+        "Last Failure": _excel_safe(failure.get("last_failure_at")),
+        "Failure Reason": posting_failure_service.sanitize_error_message(failure.get("error_message")),
+    }
+
+
+def _build_source_health_row(health: source_health_service.SourceHealth) -> Dict[str, Any]:
+    return {
+        "Source": health.source,
+        "Table": health.table,
+        "Extraction Health": health.extraction_health,
+        "Last Successful Extraction": _excel_safe(health.last_successful_extraction_at),
+        "Last Run": _excel_safe(health.last_run_at),
+        "Last Run Status": health.last_run_status,
+        "Newest Record Change": _excel_safe(health.last_record_change_at),
+        "Record Count": health.record_count,
+        "Warning": health.warning,
+    }
+
+
+def _posting_note(
+    create_payload: Dict[str, Any],
+    office_resolved: bool,
+    latest_attempt_rows: Optional[List[Dict[str, Any]]],
+) -> Optional[str]:
+    """
+    What the scheduled run will do about a previous failure, using the same
+    should_suppress_attempt() rule as posting. Without live refdata the
+    payload's officeId is unknown, so a suppression can't be confirmed here.
+    """
+    failed = [row for row in latest_attempt_rows or [] if row.get("status") == "FAILED"]
+
+    if not failed:
+        return None
+
+    if office_resolved and posting_failure_service.should_suppress_attempt(create_payload, latest_attempt_rows):
+        return POSTING_NOTE_SUPPRESSED
+
+    classification = posting_failure_service.classify_failure(
+        ACTION_CREATE_USER, failed[-1].get("error_message"), failed[-1].get("http_status_code")
+    )
+
+    if not office_resolved and classification.failure_class == posting_failure_service.CLASS_PERMANENT_VALIDATION:
+        return POSTING_NOTE_UNKNOWN
+
+    return POSTING_NOTE_RETRY.format(failure_class=classification.failure_class)
 
 
 def _is_wrap_column(column_name: str) -> bool:
@@ -1202,10 +1379,15 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
         ),
         (
             "How to read each worksheet",
-            "Executive Summary: run-level KPIs and distributions. Ready To Post: the clean, business view of "
-            "everyone about to be posted. Payload Preview: the exact technical fields the integration would send, "
-            "plus data-quality flags -- use this to troubleshoot a specific candidate. Posting Results: what "
-            "actually happened this run, read from the permanent audit log. Pending Office Mapping / Pending "
+            "Executive Summary: run-level KPIs, cumulative Production totals since go-live, source health and "
+            "distributions. Ready To Post: ONLY the candidates the scheduled run will post automatically (same "
+            "rules as posting: READY_TO_POST, entered scope at/after the go-live cutover, still \"Mobility in "
+            "process\" in Jobvite, no SUCCESS/ALREADY_EXISTS Create User result). Payload Preview: the exact "
+            "technical fields the integration would send for those same candidates, plus data-quality flags. "
+            "Posting Results: what actually happened this run, read from the permanent audit log, including the "
+            "HTTP status, failure stage and a sanitized reason. Outstanding Failures: every application/action "
+            "whose latest attempt failed and has not been resolved since. Source Health: Jobvite and HiBob "
+            "freshness. Pending Office Mapping / Pending "
             "Recruiter Review / Excluded - Benivo Scope / Country Data Warnings: exception lists needing "
             "attention (only appear when non-empty). Go-Live Status: where each candidate sits relative to the "
             "production go-live cutover. Bob Date Reconciliation: HiBob Start Date and Last Working Day "
@@ -1298,6 +1480,51 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "their eligibility.",
         ),
         (
+            "Ready To Post vs Pre-Go-Live Backlog",
+            "A candidate can be READY_TO_POST in the database and still not be posted automatically: candidates "
+            "already in scope before the production go-live (the Pre-Go-Live Backlog) are never posted by the "
+            "schedule. They are NOT on Ready To Post or Payload Preview; they remain visible on Go-Live Status and "
+            "are counted separately in the Executive Summary (\"Ready To Post - Pre-Go-Live Backlog\"). Nothing "
+            "is deleted. Historical candidates are reconciled separately (scripts/reconcile_historical_candidates.py).",
+        ),
+        (
+            "Failures and retries",
+            "Failure Stage says where an attempt stopped: PRE_VALIDATION (blocked before calling Benivo, e.g. no "
+            "office mapping), DUPLICATE_CHECK (the Benivo user lookup failed, so nothing was created), CREATE_USER "
+            "(Benivo answered with an error), UNEXPECTED_ERROR (the outcome is unknown) or ENRICHMENT (a Case "
+            "update). Failure Class says what happens next: PERMANENT_VALIDATION -- Benivo rejected the data; the "
+            "same payload is not sent again until the source data is corrected in Jobvite; RETRYABLE -- a "
+            "temporary or technical problem, retried automatically; AMBIGUOUS -- retried only after a fresh "
+            "duplicate check; PRE_VALIDATION -- re-checked every run once the data gap is fixed. Temporary "
+            "network errors are never suppressed. Phone numbers are sent only when they are a valid international "
+            "(E.164) number -- otherwise the phone is left out; if Benivo rejects a phone number and nothing "
+            "else, the candidate is re-checked and created once without it. Attempts counts consecutive failures "
+            "since the last success.",
+        ),
+        (
+            "Production totals since go-live",
+            "Counted from the audit log since the go-live cutover. Create User Attempts counts every call "
+            "(retries included); Unique Candidates counts people. Created = new Benivo profiles made by the "
+            "automation; Already Existed = a Benivo profile with that email already existed, so nothing was "
+            "created. Candidates Still Failing have no successful result yet.",
+        ),
+        (
+            "Source Health",
+            "HiBob extraction health comes from the HiBob ETL's own run history (HEALTHY / STALE / FAILING). "
+            "Jobvite has no ETL run history, so its extraction health is always UNVERIFIED: the newest Jobvite "
+            "application change is shown as an indicator only. No recent changes can simply mean a quiet period "
+            "-- it is not, by itself, proof that the ETL failed; verify the Jobvite ETL directly when warned. "
+            "UNAVAILABLE means the freshness data itself could not be read.",
+        ),
+        (
+            "HiBob Employee ID",
+            "Bob Date Reconciliation also shows the HiBob Employee ID check per case: ALREADY_SENT / "
+            "ALREADY_IN_BENIVO = Benivo already holds it; UPDATE_REQUIRED = not sent yet (written only when the "
+            "write gates are open, and only into an empty Benivo field); CONFLICT = Benivo holds a different value "
+            "and it is never overwritten; MISSING_IN_BOB = HiBob has no Employee ID; NOT_EVALUATED = no HiBob "
+            "record was matched.",
+        ),
+        (
             "Go-Live categories",
             "Pre-Go-Live Backlog: existed in scope before the production cutover -- excluded from automatic "
             "posting even while still READY_TO_POST. Newly Eligible: entered scope after the cutover but isn't "
@@ -1332,6 +1559,39 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
     ws.page_setup.orientation = "portrait"
     ws.page_setup.fitToWidth = 1
     ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+
+def _cumulative_summary_rows(go_live_at: Optional[datetime], cumulative: Optional[Dict[str, Any]]) -> List[Any]:
+    """Executive Summary: CREATE_USER totals since the Production go-live (post_log_repository.get_cumulative_posting_metrics())."""
+    rows: List[Any] = [("Production Since Go-Live", SECTION_HEADER)]
+
+    if go_live_at is None or cumulative is None:
+        rows.append(("Production Totals", "N/A (BENIVO_GO_LIVE_AT not configured)"))
+        return rows
+
+    unique = cumulative.get("unique_candidates") or 0
+    rows.extend([
+        ("Since", _excel_safe(go_live_at)),
+        ("Create User Attempts (calls, retries included)", cumulative.get("attempts") or 0),
+        ("Unique Candidates Attempted", unique),
+        ("Created In Benivo (SUCCESS)", _count_with_pct(cumulative.get("success") or 0, unique)),
+        ("Already Existed In Benivo (ALREADY_EXISTS)", _count_with_pct(cumulative.get("already_exists") or 0, unique)),
+        ("Failed Attempts", cumulative.get("failed_attempts") or 0),
+        ("Candidates With At Least One Failure", cumulative.get("candidates_with_failures") or 0),
+        ("Candidates Still Failing (no success yet)", cumulative.get("candidates_still_failing") or 0),
+        ("Last Create User Attempt", _excel_safe(cumulative.get("last_attempt_at")) or "None yet"),
+    ])
+    return rows
+
+
+def _source_health_summary_rows(source_health: List[source_health_service.SourceHealth]) -> List[Any]:
+    rows: List[Any] = [("Source Health", SECTION_HEADER)]
+    for health in source_health:
+        rows.append((f"{health.source} Extraction Health", source_health_service.summarize(health)))
+        rows.append((f"{health.source} Last Successful Extraction", _excel_safe(health.last_successful_extraction_at) or "Unknown"))
+        rows.append((f"{health.source} Newest Record Change", _excel_safe(health.last_record_change_at) or "Unknown"))
+        rows.append((f"{health.source} Record Count", health.record_count if health.record_count is not None else "Unknown"))
+    return rows
 
 
 def _fetch_refdata_if_allowed() -> Optional[Dict[str, Any]]:
@@ -1402,6 +1662,10 @@ def generate_reports(
 
     all_candidates = candidate_repository.get_all_candidates_for_report()
     terminal_eids = post_log_repository.get_terminal_post_log_application_eids()
+    # The exact set the scheduled posting run would select now (go-live
+    # cutoff, live Jobvite workflow re-check, terminal exclusion) -- see
+    # candidate_repository.SCHEDULED_ELIGIBILITY_WHERE.
+    scheduled_eligible_eids = candidate_repository.get_scheduled_eligible_application_eids()
     scope_history_map = candidate_repository.get_scope_history_map()
     go_live_at = config.go_live_at()
     selected_eids = {c.get("application_eid") for c in selected_candidates}
@@ -1450,7 +1714,28 @@ def generate_reports(
     # classification_service is the single place that decides READY_TO_POST
     # vs PENDING_OFFICE_MAPPING (via the same WORKPLACE_RULES + refdata office
     # mapping) -- this report displays that decision, it does not re-derive it.
-    ready_to_post_population = [c for c in mobility_candidates if c.get("benivo_status") == "READY_TO_POST"]
+    ready_status_population = [c for c in mobility_candidates if c.get("benivo_status") == "READY_TO_POST"]
+    # Actionable Ready To Post = what the schedule will actually post. The
+    # rest of READY_TO_POST (pre-go-live backlog, a terminal CREATE_USER
+    # result, a stale cached workflow) stays on Go-Live Status and is only
+    # counted here -- nothing is deleted or re-statused.
+    ready_to_post_population = [c for c in ready_status_population if c.get("application_eid") in scheduled_eligible_eids]
+    ready_not_scheduled = [
+        c
+        for c in ready_status_population
+        if c.get("application_eid") not in scheduled_eligible_eids and c.get("application_eid") not in terminal_eids
+    ]
+    # Without a configured cutover posting applies no go-live filter, so
+    # nothing it excludes is "backlog" (_go_live_category() would say so).
+    ready_backlog_count = sum(
+        1
+        for c in ready_not_scheduled
+        if go_live_at is not None
+        and _go_live_category(c.get("benivo_status"), scope_history_map.get(c.get("application_eid")), go_live_at)
+        == GO_LIVE_PRE_GO_LIVE_BACKLOG
+    )
+    ready_other_gate_count = len(ready_not_scheduled) - ready_backlog_count
+    ready_terminal_count = sum(1 for c in ready_status_population if c.get("application_eid") in terminal_eids)
     pending_office_mapping_population = [c for c in mobility_candidates if c.get("benivo_status") == "PENDING_OFFICE_MAPPING"]
     excluded_mobility_support_population = [c for c in mobility_candidates if c.get("benivo_status") == EXCLUDED_MOBILITY_SUPPORT]
     # Sourced from all_candidates, NOT mobility_candidates: a NO_LONGER_ELIGIBLE
@@ -1462,6 +1747,16 @@ def generate_reports(
     no_longer_eligible_population = [c for c in all_candidates if c.get("benivo_status") == NO_LONGER_ELIGIBLE]
 
     refdata = _fetch_refdata_if_allowed()
+
+    # Previous Create User attempts of the actionable population: drives the
+    # Ready To Post "Posting Note" with the same suppression rule posting uses.
+    try:
+        latest_attempts = post_log_repository.get_latest_create_user_attempt_rows(
+            [c.get("application_eid") for c in ready_to_post_population if c.get("application_eid")]
+        )
+    except Exception:
+        logger.exception("Could not read previous Create User attempts for the report; Posting Note left blank.")
+        latest_attempts = {}
 
     # officeName/officeId here are display enrichment only (live refdata
     # lookup), not a readiness decision -- readiness was already decided by
@@ -1483,8 +1778,17 @@ def generate_reports(
         preview_row = _build_payload_preview_row(candidate, office, execution_timestamp, selected=selected, terminal_eids=terminal_eids)
         payload_preview_rows.append(preview_row)
 
+        # Same payload posting would send (posting_service.build_benivo_payload()).
+        effective_start_date, _start_date_source = resolve_effective_start_date(candidate.get("start_date"), execution_timestamp)
+        posting_note = _posting_note(
+            posting_service.build_benivo_payload(candidate, office, effective_start_date),
+            office is not None,
+            latest_attempts.get(application_eid),
+        )
         ready_to_post_rows.append(
-            _build_ready_to_post_row(candidate, office, execution_timestamp, payload_ready=preview_row["payload_ready"])
+            _build_ready_to_post_row(
+                candidate, office, execution_timestamp, payload_ready=preview_row["payload_ready"], posting_note=posting_note
+            )
         )
 
     missing_office_rows = [
@@ -1589,6 +1893,19 @@ def generate_reports(
 
     terminal_already_processed = sum(1 for c in all_candidates if c.get("application_eid") in terminal_eids)
 
+    outstanding_failure_rows = [
+        _build_outstanding_failure_row(failure, candidates_by_eid) for failure in post_log_repository.get_outstanding_failures()
+    ]
+    outstanding_create_user_failures = sum(1 for r in outstanding_failure_rows if r["Action"] == ACTION_CREATE_USER)
+    outstanding_permanent_failures = sum(
+        1 for r in outstanding_failure_rows if r["Failure Class"] == posting_failure_service.CLASS_PERMANENT_VALIDATION
+    )
+
+    cumulative = post_log_repository.get_cumulative_posting_metrics(go_live_at) if go_live_at else None
+
+    source_health = source_health_service.collect_source_health(execution_timestamp)
+    source_health_rows = [_build_source_health_row(h) for h in source_health]
+
     # Data-quality rollup over the Payload Preview population -- mirrors the
     # per-row flags in _build_payload_preview_row() so these counts are
     # visible in the Executive Summary without opening the detail sheet.
@@ -1635,6 +1952,9 @@ def generate_reports(
         ("Candidates Synced", candidates_synced_display),
         ("Candidates Marked No Longer Eligible (this sync)", candidates_marked_no_longer_eligible_display),
         ("Ready To Post", _count_with_pct(ready_to_post_count, total_candidates)),
+        ("Ready To Post - Pre-Go-Live Backlog (not auto-posted)", ready_backlog_count),
+        ("Ready To Post - Other Eligibility Gate (not auto-posted)", ready_other_gate_count),
+        ("Ready To Post - Already Has Terminal Create User Result", ready_terminal_count),
         ("Successfully Posted", _count_with_pct(posting_success, posting_attempted)),
         ("Already Exists", _count_with_pct(posting_already_exists, posting_attempted)),
         ("Failed", _count_with_pct(posting_failed, posting_attempted)),
@@ -1643,6 +1963,11 @@ def generate_reports(
         ("Excluded - Mobility Support", _count_with_pct(excluded_mobility_support_count, total_candidates)),
         ("No Longer Eligible (Jobvite workflow moved on)", _count_with_pct(no_longer_eligible_count, total_candidates)),
         ("Agency-Sourced (Ready To Post)", _count_with_pct(agency_sourced_ready_to_post_count, ready_to_post_count)),
+        ("Outstanding Failures (all actions)", len(outstanding_failure_rows)),
+        ("Outstanding Create User Failures", outstanding_create_user_failures),
+        ("Outstanding Permanent Validation Failures", outstanding_permanent_failures),
+        *_cumulative_summary_rows(go_live_at, cumulative),
+        *_source_health_summary_rows(source_health),
         ("Country Source Distribution", SECTION_HEADER),
         ("Candidate Home Country", _count_with_pct(country_source_counts[SOURCE_CANDIDATE_HOME_COUNTRY], len(relocation_yes))),
         ("Current Location Fallback", _count_with_pct(country_source_counts[SOURCE_CURRENT_LOCATION], len(relocation_yes))),
@@ -1697,6 +2022,16 @@ def generate_reports(
         empty_note=DRY_RUN_NOTE if dry_run else "No posting attempts were recorded in this run.",
         columns=POSTING_RESULTS_COLUMNS,
         banner_text=banner_text,
+    )
+    _write_table_sheet(
+        wb.create_sheet("Outstanding Failures"),
+        outstanding_failure_rows,
+        empty_note="No outstanding failures: every attempted application/action's latest result is a success.",
+        columns=OUTSTANDING_FAILURES_COLUMNS,
+        banner_text=banner_text,
+    )
+    _write_table_sheet(
+        wb.create_sheet("Source Health"), source_health_rows, columns=SOURCE_HEALTH_COLUMNS, banner_text=banner_text
     )
     # Exception-only sheets: a worksheet is created only when it has rows --
     # a clean state (e.g. Pending Office Mapping = 0) is still fully visible
@@ -1771,6 +2106,10 @@ def generate_reports(
         "population_tier_3": population_tier_3_count,
         "population_game_presenters_and_shufflers": population_game_presenters_and_shufflers_count,
         "population_rak_operational_staff": population_rak_operational_staff_count,
+        "ready_to_post_pre_go_live_backlog": ready_backlog_count,
+        "outstanding_failures": len(outstanding_failure_rows),
+        "outstanding_create_user_failures": outstanding_create_user_failures,
+        "source_health": {h.source: h.extraction_health for h in source_health},
     }
 
     return report_path, report_metrics

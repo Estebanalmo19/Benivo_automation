@@ -366,6 +366,28 @@ def benivo_enrichment_max_attempts(default: int = 5) -> int:
     return env_positive_int("BENIVO_ENRICHMENT_MAX_ATTEMPTS", default=default)
 
 
+def benivo_suppress_repeated_permanent_failures() -> bool:
+    """
+    Default True. A Create User whose most recent attempt failed ONLY with
+    a permanent Benivo validation rejection (HTTP 400/422) is not resent
+    while the payload is byte-for-byte identical -- see
+    posting_failure_service.should_suppress_attempt(). A corrected payload,
+    or any transient/ambiguous failure, always re-enables the attempt.
+    Set false to resend identical payloads (e.g. after a Benivo-side fix).
+    """
+    return env_flag("BENIVO_SUPPRESS_REPEATED_PERMANENT_FAILURES", default=True)
+
+
+def source_freshness_max_age_hours(default: int = 36) -> int:
+    """
+    Default 36. A source whose latest SUCCESSFUL extraction (or, for a
+    source with no run metadata, latest observed record change) is older
+    than this is flagged in the report's Source Health section. Report-only
+    -- never blocks sync, posting or reconciliation.
+    """
+    return env_positive_int("SOURCE_FRESHNESS_MAX_AGE_HOURS", default=default)
+
+
 def legacy_max_candidates(default: int = 1) -> int:
     """Fallback default for candidate_repository.get_ready_candidates() when no explicit limit is passed."""
     return env_positive_int("MAX_CANDIDATES", default=default)

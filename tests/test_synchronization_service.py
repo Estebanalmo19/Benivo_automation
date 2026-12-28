@@ -378,6 +378,11 @@ def test_phone_source_selection_sql_pattern_agrees_with_normalize_phone_number()
         "+(353) 87 123 4567",
         "+44 abc 900123",
         "++447700900123",
+        # Structural E.164 (2026-12 incident shape, synthetic digits).
+        "+973 1234567890123",
+        "+9731234567890123",
+        "+973123456789012",
+        "+0447700900123",
     ]
 
     for raw_value in examples:

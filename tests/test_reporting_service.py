@@ -636,6 +636,25 @@ def _patch_common(monkeypatch, tmp_path, population, post_log_rows=None, scope_h
     monkeypatch.setattr(reporting.posting_service, "allow_reference_data_calls", lambda: False)
     monkeypatch.setattr(reporting.config, "go_live_at", lambda: go_live_at)
 
+    # Mirrors candidate_repository.SCHEDULED_ELIGIBILITY_WHERE for the fixture
+    # population (no terminal rows here): READY_TO_POST + relocation Yes +
+    # Mobility workflow + go-live cutoff (when configured).
+    def _scheduled_eligible():
+        history = scope_history or {}
+        return {
+            c["application_eid"]
+            for c in population
+            if c.get("benivo_status") == "READY_TO_POST"
+            and c.get("is_relocation_required") == "Yes"
+            and c.get("workflow_state") == "Mobility in process"
+            and (go_live_at is None or (history.get(c["application_eid"]) is not None and history[c["application_eid"]] >= go_live_at))
+        }
+
+    monkeypatch.setattr(reporting.candidate_repository, "get_scheduled_eligible_application_eids", _scheduled_eligible)
+    monkeypatch.setattr(reporting.post_log_repository, "get_outstanding_failures", lambda: [])
+    monkeypatch.setattr(reporting.post_log_repository, "get_cumulative_posting_metrics", lambda since: {})
+    monkeypatch.setattr(reporting.source_health_service, "collect_source_health", lambda now=None: [])
+
 
 def test_generate_reports_produces_expected_sheet_names(tmp_path, monkeypatch):
     _patch_common(monkeypatch, tmp_path, _mock_population())
@@ -646,7 +665,7 @@ def test_generate_reports_produces_expected_sheet_names(tmp_path, monkeypatch):
     assert set(wb.sheetnames) == {
         "Instructions", "Executive Summary", "Ready To Post", "Posting Results",
         "Pending Office Mapping", "Pending Recruiter Review", "Country Data Warnings", "Payload Preview",
-        "Go-Live Status",
+        "Go-Live Status", "Outstanding Failures", "Source Health",
     }
     assert wb.sheetnames[0] == "Instructions"
     assert wb.sheetnames[1] == "Executive Summary"

@@ -45,16 +45,136 @@ def get_post_log_rows_for_run(run_id: str) -> List[Dict[str, Any]]:
     """
     query = """
         SELECT application_eid, candidate_eid, email, action, status,
-               benivo_user_id, benivo_assignment_id, error_message, posted_at
+               benivo_user_id, benivo_assignment_id, error_message, http_status_code, posted_at
         FROM post_log
         WHERE run_id = %(run_id)s
           AND action = ANY(%(actions)s)
-        ORDER BY application_eid, posted_at
+        ORDER BY application_eid, posted_at, id
     """
 
     with db_cursor() as cur:
         cur.execute(query, {"run_id": run_id, "actions": list(POSTING_RESULT_ACTIONS)})
         return [dict(row) for row in cur.fetchall()]
+
+
+def get_latest_create_user_attempt_rows(application_eids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    application_eid -> every CREATE_USER row of the most recent run that
+    attempted it (a run can hold more than one: the phone-free retry, see
+    posting_service.post_single_candidate()). Input to
+    posting_failure_service.should_suppress_attempt(). request_payload is
+    the payload actually sent. Read-only. Candidates never attempted are absent.
+    """
+    if not application_eids:
+        return {}
+
+    query = """
+        WITH latest AS (
+            SELECT DISTINCT ON (application_eid) application_eid, run_id
+            FROM post_log
+            WHERE action = %(action)s
+              AND application_eid = ANY(%(application_eids)s)
+            ORDER BY application_eid, posted_at DESC, id DESC
+        )
+        SELECT pl.application_eid, pl.status, pl.http_status_code, pl.error_message,
+               pl.request_payload, pl.posted_at
+        FROM post_log pl
+        JOIN latest l
+          ON l.application_eid = pl.application_eid
+         AND l.run_id IS NOT DISTINCT FROM pl.run_id
+        WHERE pl.action = %(action)s
+        ORDER BY pl.application_eid, pl.posted_at, pl.id
+    """
+
+    with db_cursor() as cur:
+        cur.execute(query, {"action": ACTION_CREATE_USER, "application_eids": list(application_eids)})
+        rows: Dict[str, List[Dict[str, Any]]] = {}
+        for row in cur.fetchall():
+            rows.setdefault(row["application_eid"], []).append(dict(row))
+        return rows
+
+
+def get_outstanding_failures() -> List[Dict[str, Any]]:
+    """
+    One row per (application_eid, action) whose LATEST post_log row is
+    FAILED -- i.e. not resolved by a later SUCCESS/ALREADY_EXISTS. Carries
+    the latest failure's http_status_code/error_message and the consecutive
+    failure streak since the last success (attempt_count, first/last
+    failure timestamps). No email or payload columns. Read-only.
+    """
+    query = """
+        WITH ranked AS (
+            SELECT application_eid, action, status, http_status_code, error_message, posted_at,
+                   ROW_NUMBER() OVER (PARTITION BY application_eid, action ORDER BY posted_at DESC, id DESC) AS rn,
+                   MAX(posted_at) FILTER (WHERE status = ANY(%(terminal_statuses)s))
+                       OVER (PARTITION BY application_eid, action) AS last_success_at
+            FROM post_log
+            WHERE application_eid IS NOT NULL
+        )
+        SELECT r.application_eid, r.action, r.http_status_code, r.error_message,
+               streak.attempt_count, streak.first_failure_at, streak.last_failure_at
+        FROM ranked r
+        CROSS JOIN LATERAL (
+            SELECT COUNT(*) AS attempt_count,
+                   MIN(f.posted_at) AS first_failure_at,
+                   MAX(f.posted_at) AS last_failure_at
+            FROM post_log f
+            WHERE f.application_eid = r.application_eid
+              AND f.action = r.action
+              AND f.status = 'FAILED'
+              AND (r.last_success_at IS NULL OR f.posted_at > r.last_success_at)
+        ) streak
+        WHERE r.rn = 1
+          AND r.status = 'FAILED'
+        ORDER BY streak.last_failure_at DESC, r.application_eid, r.action
+    """
+
+    with db_cursor() as cur:
+        cur.execute(query, {"terminal_statuses": list(TERMINAL_POST_LOG_STATUSES)})
+        return [dict(row) for row in cur.fetchall()]
+
+
+def get_cumulative_posting_metrics(since: datetime) -> Dict[str, Any]:
+    """
+    CREATE_USER totals for every row posted at/after `since` (the Production
+    go-live): attempts (rows) vs unique candidates, per status. Read-only.
+    """
+    query = """
+        WITH scoped AS (
+            SELECT application_eid, status, posted_at
+            FROM post_log
+            WHERE action = %(action)s
+              AND posted_at >= %(since)s
+        ),
+        resolved AS (
+            SELECT DISTINCT application_eid
+            FROM post_log
+            WHERE action = %(action)s
+              AND status = ANY(%(terminal_statuses)s)
+        )
+        SELECT
+            COUNT(*) AS attempts,
+            COUNT(DISTINCT s.application_eid) AS unique_candidates,
+            COUNT(*) FILTER (WHERE s.status = 'SUCCESS') AS success,
+            COUNT(*) FILTER (WHERE s.status = 'ALREADY_EXISTS') AS already_exists,
+            COUNT(*) FILTER (WHERE s.status = 'FAILED') AS failed_attempts,
+            COUNT(DISTINCT s.application_eid) FILTER (WHERE s.status = 'FAILED') AS candidates_with_failures,
+            COUNT(DISTINCT s.application_eid) FILTER (
+                WHERE s.status = 'FAILED' AND r.application_eid IS NULL
+            ) AS candidates_still_failing,
+            MIN(s.posted_at) AS first_attempt_at,
+            MAX(s.posted_at) AS last_attempt_at
+        FROM scoped s
+        LEFT JOIN resolved r ON r.application_eid = s.application_eid
+    """
+
+    with db_cursor() as cur:
+        cur.execute(
+            query,
+            {"action": ACTION_CREATE_USER, "since": since, "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES)},
+        )
+        row = cur.fetchone()
+        return dict(row) if row else {}
 
 
 def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_attempts: int) -> List[Dict[str, Any]]:

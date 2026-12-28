@@ -195,7 +195,7 @@ def test_one_candidate_exception_does_not_stop_the_batch(monkeypatch):
     monkeypatch.setattr(benivo_client, "get_refdata", lambda token: REFDATA)
     candidates = [_candidate(application_eid=eid) for eid in ("A", "B", "C")]
 
-    def fake_post(token, candidate, refdata, ts):
+    def fake_post(token, candidate, refdata, ts, **_kwargs):
         if candidate["application_eid"] == "B":
             raise requests.Timeout("create timed out")
         return {"outcome": "success"}

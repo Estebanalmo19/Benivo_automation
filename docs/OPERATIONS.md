@@ -126,6 +126,26 @@ BENIVO_DRY_RUN=false BENIVO_MAX_CANDIDATES=1 BENIVO_ALLOW_REFERENCE_DATA_CALLS=t
 If the candidate isn't eligible, nothing is posted -- the log states
 exactly which check failed (e.g. `office_resolved: False`).
 
+### Repeated permanent failures (suppression)
+
+A Create User that Benivo rejected with a permanent validation error (HTTP
+400/422) is **not resent while the payload is identical** -- the log says
+`Create User NOT resent for application_eid=...` and no `post_log` row is
+written for that run. It is retried automatically as soon as the payload
+changes (the source data was corrected in Jobvite and synced). Transient or
+ambiguous failures (lookup failure, timeout, 5xx, 401/403/429, unexpected
+body) are never suppressed. The report's **Outstanding Failures** sheet
+shows each case with its Failure Stage / Failure Class / Retry Policy.
+
+To resend an identical payload anyway (e.g. after a Benivo-side fix), run
+once with `BENIVO_SUPPRESS_REPEATED_PERMANENT_FAILURES=false`.
+
+Phone numbers are sent only when structurally valid E.164 (`+`, first digit
+1-9, at most 15 digits); otherwise `phoneNumber` is omitted. If Benivo still
+rejects a phone with HTTP 400 whose only message is "Invalid phone number",
+the run re-checks duplicates and retries **once** without `phoneNumber`;
+both calls are audited as separate `CREATE_USER` rows.
+
 ## How to stop processing
 
 - **Immediately**: `sudo systemctl stop benivo-automation.timer` (or remove
