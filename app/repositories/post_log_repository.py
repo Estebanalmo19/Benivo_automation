@@ -134,47 +134,25 @@ def get_outstanding_failures() -> List[Dict[str, Any]]:
         return [dict(row) for row in cur.fetchall()]
 
 
-def get_cumulative_posting_metrics(since: datetime) -> Dict[str, Any]:
+def get_create_user_rows_since(since: datetime) -> List[Dict[str, Any]]:
     """
-    CREATE_USER totals for every row posted at/after `since` (the Production
-    go-live): attempts (rows) vs unique candidates, per status. Read-only.
+    Every CREATE_USER audit row posted at/after `since` (the Production
+    go-live): identity, status, HTTP status and error text only -- no email
+    or payload. The report derives cumulative metrics from these with
+    posting_failure_service.create_user_row_evidence(), because a row is not
+    necessarily a Create User API call. Read-only.
     """
     query = """
-        WITH scoped AS (
-            SELECT application_eid, status, posted_at
-            FROM post_log
-            WHERE action = %(action)s
-              AND posted_at >= %(since)s
-        ),
-        resolved AS (
-            SELECT DISTINCT application_eid
-            FROM post_log
-            WHERE action = %(action)s
-              AND status = ANY(%(terminal_statuses)s)
-        )
-        SELECT
-            COUNT(*) AS attempts,
-            COUNT(DISTINCT s.application_eid) AS unique_candidates,
-            COUNT(*) FILTER (WHERE s.status = 'SUCCESS') AS success,
-            COUNT(*) FILTER (WHERE s.status = 'ALREADY_EXISTS') AS already_exists,
-            COUNT(*) FILTER (WHERE s.status = 'FAILED') AS failed_attempts,
-            COUNT(DISTINCT s.application_eid) FILTER (WHERE s.status = 'FAILED') AS candidates_with_failures,
-            COUNT(DISTINCT s.application_eid) FILTER (
-                WHERE s.status = 'FAILED' AND r.application_eid IS NULL
-            ) AS candidates_still_failing,
-            MIN(s.posted_at) AS first_attempt_at,
-            MAX(s.posted_at) AS last_attempt_at
-        FROM scoped s
-        LEFT JOIN resolved r ON r.application_eid = s.application_eid
+        SELECT application_eid, status, http_status_code, error_message, posted_at
+        FROM post_log
+        WHERE action = %(action)s
+          AND posted_at >= %(since)s
+        ORDER BY posted_at, id
     """
 
     with db_cursor() as cur:
-        cur.execute(
-            query,
-            {"action": ACTION_CREATE_USER, "since": since, "terminal_statuses": list(TERMINAL_POST_LOG_STATUSES)},
-        )
-        row = cur.fetchone()
-        return dict(row) if row else {}
+        cur.execute(query, {"action": ACTION_CREATE_USER, "since": since})
+        return [dict(row) for row in cur.fetchall()]
 
 
 def get_enrichment_retry_cohort(action: str, since: datetime, run_id: str, max_attempts: int) -> List[Dict[str, Any]]:

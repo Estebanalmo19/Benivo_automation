@@ -652,7 +652,7 @@ def _patch_common(monkeypatch, tmp_path, population, post_log_rows=None, scope_h
 
     monkeypatch.setattr(reporting.candidate_repository, "get_scheduled_eligible_application_eids", _scheduled_eligible)
     monkeypatch.setattr(reporting.post_log_repository, "get_outstanding_failures", lambda: [])
-    monkeypatch.setattr(reporting.post_log_repository, "get_cumulative_posting_metrics", lambda since: {})
+    monkeypatch.setattr(reporting.post_log_repository, "get_create_user_rows_since", lambda since: [])
     monkeypatch.setattr(reporting.source_health_service, "collect_source_health", lambda now=None: [])
 
 

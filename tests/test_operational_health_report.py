@@ -38,7 +38,7 @@ def _generate(tmp_path, monkeypatch, population, **kwargs):
     if "outstanding" in extra:
         monkeypatch.setattr(reporting.post_log_repository, "get_outstanding_failures", lambda: extra["outstanding"])
     if "cumulative" in extra:
-        monkeypatch.setattr(reporting.post_log_repository, "get_cumulative_posting_metrics", lambda since: extra["cumulative"])
+        monkeypatch.setattr(reporting.post_log_repository, "get_create_user_rows_since", lambda since: extra["cumulative"])
     if "source_health" in extra:
         monkeypatch.setattr(reporting.source_health_service, "collect_source_health", lambda now=None: extra["source_health"])
     if "eligible" in extra:
@@ -165,9 +165,11 @@ def test_outstanding_failures_sheet_classifies_and_sanitizes(tmp_path, monkeypat
     assert "1234567890123" not in yang["Failure Reason"] and "x@example.com" not in yang["Failure Reason"]
     assert rows["OTHER-1"]["Failure Stage"] == pf.STAGE_ENRICHMENT
     assert rows["OTHER-1"]["Failure Class"] == pf.CLASS_RETRYABLE
+    assert "enrichment retry step" in rows["OTHER-1"]["Retry Policy"]
+    assert yang["Retry Policy"] == pf.RETRY_POLICY_TEXT[pf.CLASS_PERMANENT_VALIDATION]
     assert summary["Outstanding Failures (all actions)"] == 2
     assert summary["Outstanding Create User Failures"] == 1
-    assert summary["Outstanding Permanent Validation Failures"] == 1
+    assert summary["Outstanding Permanent Validation Failures (all actions)"] == 1
     assert metrics["outstanding_failures"] == 2
 
 
@@ -216,7 +218,7 @@ def test_posting_results_show_http_status_stage_reason_and_call_count(tmp_path, 
     rows = {r["Application EID"]: r for r in _sheet(load_workbook(report_path), "Posting Results")}
 
     assert rows["A"]["Create User Result"] == "SUCCESS"
-    assert rows["A"]["Create User Calls"] == 2
+    assert rows["A"]["Create User Audit Rows"] == 2
     assert rows["A"]["HTTP Status"] == 200
     assert rows["A"]["Failure Stage"] is None
     assert rows["A"]["Case Update HTTP Status"] == 204
@@ -228,20 +230,44 @@ def test_posting_results_show_http_status_stage_reason_and_call_count(tmp_path, 
 
 # --- cumulative Production totals ------------------------------------------------------------
 
-def test_cumulative_production_metrics_since_go_live(tmp_path, monkeypatch):
-    cumulative = {
-        "attempts": 30, "unique_candidates": 6, "success": 4, "already_exists": 1, "failed_attempts": 25,
-        "candidates_with_failures": 2, "candidates_still_failing": 1,
-        "last_attempt_at": datetime.datetime(2026, 12, 28, 6, tzinfo=datetime.timezone.utc),
-    }
-    report_path, _ = _generate(tmp_path, monkeypatch, [_complete_candidate("A")], go_live_at=GO_LIVE_AT, cumulative=cumulative)
+def _cu(eid, status, http=None, message=None, hour=6):
+    return {"application_eid": eid, "status": status, "http_status_code": http, "error_message": message,
+            "posted_at": datetime.datetime(2026, 12, 20, hour, tzinfo=datetime.timezone.utc)}
+
+
+CUMULATIVE_ROWS = [
+    _cu("A", "SUCCESS", 200),
+    _cu("B", "ALREADY_EXISTS", None),  # lookup only -- no Create User call
+    _cu("C", "FAILED", 400, '[{"success": false}]'),  # Benivo Create User error (confirmed response)
+    _cu("C", "FAILED", 400, '[{"success": false}]'),
+    _cu("D", "FAILED", None, "Could not resolve Benivo officeId for workplace='x'"),  # never sent
+    _cu("E", "FAILED", 500, "Duplicate check failed, create-user not attempted: HTTP 500: boom"),  # never sent
+    _cu("F", "FAILED", None, "Posting raised Timeout; retryable.", hour=7),  # unknown outcome
+    _cu("F", "SUCCESS", 200, hour=8),
+]
+
+
+def test_cumulative_metrics_distinguish_audit_rows_from_confirmed_api_calls(tmp_path, monkeypatch):
+    _patch_common(monkeypatch, tmp_path, [_complete_candidate("A")], go_live_at=GO_LIVE_AT)
+    monkeypatch.setattr(reporting.post_log_repository, "get_create_user_rows_since", lambda since: CUMULATIVE_ROWS)
+    monkeypatch.setattr(reporting.post_log_repository, "get_terminal_post_log_application_eids", lambda: {"A", "B", "F"})
+
+    report_path, _ = reporting.generate_reports(selected_candidates=[], dry_run=True, posting_limit=5, run_id="run-1")
     _wb, summary = _summary(report_path)
 
-    assert summary["Create User Attempts (calls, retries included)"] == 30
-    assert summary["Unique Candidates Attempted"] == 6
-    assert summary["Created In Benivo (SUCCESS)"] == "4 (66.7%)"
-    assert summary["Already Existed In Benivo (ALREADY_EXISTS)"] == "1 (16.7%)"
-    assert summary["Candidates Still Failing (no success yet)"] == 1
+    assert summary["Create User Audit Rows (all outcomes)"] == 8
+    assert summary["Unique Candidates With Create User Audit Rows"] == 6
+    assert summary["Created In Benivo (SUCCESS)"] == "2 (33.3%)"
+    assert summary["Already Existed In Benivo (ALREADY_EXISTS -- lookup only, no Create User call)"] == "1 (16.7%)"
+    assert summary["Failed Audit Rows"] == 5
+    assert summary["Failed -- Benivo Create User Returned An Error"] == 2
+    assert summary["Failed -- Blocked Before Create User (pre-validation / duplicate check)"] == 2
+    assert summary["Failed -- Outcome Unknown (exception, no HTTP response recorded)"] == 1
+    # SUCCESS (2) + Benivo errors (2); ALREADY_EXISTS, blocked and unknown rows are never counted as calls.
+    assert summary["Confirmed Create User API Responses (SUCCESS + Benivo errors)"] == 4
+    assert summary["Candidates With At Least One Failure"] == 4
+    assert summary["Candidates Still Failing (no success yet)"] == 3  # C, D, E (F later succeeded)
+    assert not any("Attempts (calls" in str(label) for label in summary)
 
 
 def test_cumulative_metrics_not_applicable_without_go_live(tmp_path, monkeypatch):
@@ -250,21 +276,21 @@ def test_cumulative_metrics_not_applicable_without_go_live(tmp_path, monkeypatch
     assert summary["Production Totals"] == "N/A (BENIVO_GO_LIVE_AT not configured)"
 
 
-def test_cumulative_metrics_query_scoped_to_create_user_since_go_live():
+def test_create_user_rows_query_scoped_to_create_user_since_go_live_without_pii():
     from unittest.mock import MagicMock, patch
 
     cursor = MagicMock()
-    cursor.fetchone.return_value = {"attempts": 0}
+    cursor.fetchall.return_value = []
     db = MagicMock()
     db.__enter__.return_value = cursor
 
     with patch.object(post_log_repository, "db_cursor", return_value=db):
-        post_log_repository.get_cumulative_posting_metrics(GO_LIVE_AT)
+        assert post_log_repository.get_create_user_rows_since(GO_LIVE_AT) == []
 
     sql, params = cursor.execute.call_args.args
-    assert "COUNT(DISTINCT s.application_eid) AS unique_candidates" in sql
     assert "posted_at >= %(since)s" in sql
-    assert params == {"action": "CREATE_USER", "since": GO_LIVE_AT, "terminal_statuses": ["SUCCESS", "ALREADY_EXISTS"]}
+    assert "email" not in sql.lower() and "payload" not in sql.lower()
+    assert params == {"action": "CREATE_USER", "since": GO_LIVE_AT}
 
 
 # --- HiBob Employee ID reporting -------------------------------------------------------------

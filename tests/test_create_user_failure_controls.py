@@ -21,7 +21,24 @@ EMAIL = "jane@example.com"
 EXECUTION_TIMESTAMP = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
 REFDATA = {"offices": [{"id": "office-1", "officeName": "Colombia (ARRISE Live)"}]}
 VALID_SHAPE_PHONE = "+447700900123"  # passes the structural rule; Benivo (mocked) still rejects it
-PHONE_ONLY_BODY = {"hasError": True, "message": {"description": "Invalid phone number"}}
+SYNTHETIC_EMAIL = "synthetic@example.com"
+
+
+def _production_400(errors=None, **overrides):
+    """The exact Create User HTTP 400 body shape observed in Production (2026-12), synthetic values."""
+    row = {
+        "benivoId": None,
+        "assignmentId": None,
+        "email": SYNTHETIC_EMAIL,
+        "success": False,
+        "errors": [{"type": "Invalid phone number", "message": " Invalid phone number"}] if errors is None else errors,
+        "warnings": [],
+    }
+    row.update(overrides)
+    return [row]
+
+
+PHONE_ONLY_BODY = _production_400()
 
 
 @pytest.fixture(autouse=True)
@@ -72,17 +89,36 @@ def _sent_create_payloads(mock_post):
 
 # --- is_phone_only_rejection() -----------------------------------------------------------
 
+def test_phone_only_rejection_detected_for_exact_production_shape():
+    body = json.loads("""[
+      {
+        "benivoId": null,
+        "assignmentId": null,
+        "email": "synthetic@example.com",
+        "success": false,
+        "errors": [
+          {
+            "type": "Invalid phone number",
+            "message": " Invalid phone number"
+          }
+        ],
+        "warnings": []
+      }
+    ]""")
+    assert body == PHONE_ONLY_BODY
+    assert pf.is_phone_only_rejection(400, body) is True
+
+
 @pytest.mark.parametrize(
     "body",
     [
-        PHONE_ONLY_BODY,
-        {"hasError": True, "message": "Invalid phone number"},
-        {"hasError": True, "message": "invalid phone number."},
-        {"hasError": True, "errors": [{"field": "phoneNumber", "message": "Invalid phone number"}]},
-        {"hasError": True, "code": 400, "message": {"code": "E1", "description": " Invalid phone number "}},
+        _production_400(errors=[{"type": "Invalid phone number", "message": "Invalid phone number."}]),
+        _production_400(errors=[{"type": "Invalid phone number", "message": "Invalid phone number"}] * 2),
+        _production_400(email="someone.else@example.org"),  # email is metadata, never error text
+        _production_400(email=None),
     ],
 )
-def test_phone_only_rejection_detected(body):
+def test_phone_only_rejection_detected_variants_of_production_shape(body):
     assert pf.is_phone_only_rejection(400, body) is True
 
 
@@ -91,13 +127,33 @@ def test_phone_only_rejection_detected(body):
     [
         (422, PHONE_ONLY_BODY),  # not HTTP 400
         (500, PHONE_ONLY_BODY),
+        (200, PHONE_ONLY_BODY),
         (None, PHONE_ONLY_BODY),
-        (400, {"hasError": True, "errors": ["Invalid phone number", "Invalid email"]}),  # not exclusively phone
-        (400, {"hasError": True, "message": "Invalid phone number", "data": [{"email": EMAIL}]}),  # echoed value
-        (400, {"hasError": True}),  # no message at all
-        (400, {}),
-        (400, "Invalid phone number"),  # not a JSON object/list
-        (400, {"hasError": True, "message": "Phone number is required"}),
+        # mixed errors
+        (400, _production_400(errors=[
+            {"type": "Invalid phone number", "message": " Invalid phone number"},
+            {"type": "Invalid email", "message": "Invalid email"},
+        ])),
+        (400, _production_400(errors=[{"type": "Invalid office", "message": " Invalid phone number"}])),
+        (400, _production_400(errors=[{"type": "Invalid phone number", "message": "Invalid office"}])),
+        (400, _production_400(warnings=["Start date adjusted"])),
+        (400, _production_400(errors=[{"type": "Invalid phone number", "message": "Invalid phone number", "detail": "x"}])),
+        # ambiguous outcome: something may have been created / reported success
+        (400, _production_400(benivoId=605372)),
+        (400, _production_400(assignmentId=1010644)),
+        (400, _production_400(success=True)),
+        (400, _production_400(success=None)),
+        # unexpected shapes
+        (400, _production_400(errors=[])),
+        (400, [{**PHONE_ONLY_BODY[0], "errors": None}]),
+        (400, _production_400(errors=["Invalid phone number"])),  # errors not objects
+        (400, PHONE_ONLY_BODY * 2),  # more than the one user we sent
+        (400, []),
+        (400, [None]),
+        (400, {"hasError": True, "message": "Invalid phone number"}),  # dict body: not the confirmed shape
+        (400, {"hasError": True, "errors": [{"type": "Invalid phone number", "message": "Invalid phone number"}]}),
+        (400, "Invalid phone number"),
+        (400, None),
     ],
 )
 def test_phone_only_rejection_not_detected(status_code, body):
@@ -182,8 +238,13 @@ def test_phone_retry_exception_is_ambiguous_and_not_retried():
 @pytest.mark.parametrize(
     "create_response",
     [
-        _response(400, {"hasError": True, "message": "Invalid email"}),
-        _response(400, {"hasError": True, "errors": ["Invalid phone number", "Invalid email"]}),
+        _response(400, _production_400(errors=[{"type": "Invalid email", "message": "Invalid email"}])),
+        _response(400, _production_400(errors=[
+            {"type": "Invalid phone number", "message": " Invalid phone number"},
+            {"type": "Invalid email", "message": "Invalid email"},
+        ])),
+        _response(400, _production_400(benivoId=605372)),
+        _response(400, {"hasError": True, "message": "Invalid phone number"}),
         _response(500, PHONE_ONLY_BODY),
         _response(200, {"hasError": False, "data": []}),
     ],
@@ -279,6 +340,48 @@ def test_classify_failure(action, message, status, stage, failure_class):
     classification = pf.classify_failure(action, message, status)
     assert (classification.stage, classification.failure_class) == (stage, failure_class)
     assert classification.retry_policy
+
+
+@pytest.mark.parametrize("status", [400, 422, 500, None])
+@pytest.mark.parametrize(
+    "action, expected_fragment",
+    [
+        ("UPDATE_CASE", "Not retried automatically"),
+        ("UPDATE_CASE_RECRUITER", "enrichment retry step"),
+        ("UPDATE_CASE_AGENCY", "enrichment retry step"),
+        ("UPDATE_BOB_DATES", "HiBob reconciliation run"),
+        ("UPDATE_BOB_EMPLOYEE_ID", "HiBob reconciliation run"),
+        ("SOMETHING_NEW", "No automatic retry known"),
+    ],
+)
+def test_enrichment_retry_policy_reflects_its_own_mechanism_never_create_user_suppression(action, expected_fragment, status):
+    policy = pf.classify_failure(action, "boom", status).retry_policy
+    assert expected_fragment in policy
+    assert policy not in pf.RETRY_POLICY_TEXT.values()  # never the Create User wording
+
+
+def test_create_user_retry_policy_unchanged():
+    assert pf.classify_failure("CREATE_USER", "{}", 400).retry_policy == pf.RETRY_POLICY_TEXT[pf.CLASS_PERMANENT_VALIDATION]
+    assert pf.classify_failure("CREATE_USER", "{}", 503).retry_policy == pf.RETRY_POLICY_TEXT[pf.CLASS_RETRYABLE]
+
+
+@pytest.mark.parametrize(
+    "status, message, http, evidence",
+    [
+        ("SUCCESS", None, 200, pf.EVIDENCE_CONFIRMED_SUCCESS),
+        ("ALREADY_EXISTS", None, None, pf.EVIDENCE_LOOKUP_ONLY),
+        ("FAILED", json.dumps(PHONE_ONLY_BODY), 400, pf.EVIDENCE_CONFIRMED_ERROR),
+        ("FAILED", "{}", 503, pf.EVIDENCE_CONFIRMED_ERROR),
+        ("FAILED", "Create response did not include data.", 200, pf.EVIDENCE_CONFIRMED_ERROR),
+        ("FAILED", "Could not resolve Benivo officeId for workplace='x'", None, pf.EVIDENCE_NOT_SENT),
+        ("FAILED", "Payload invalid before sending to Benivo -- x", None, pf.EVIDENCE_NOT_SENT),
+        ("FAILED", "Duplicate check failed, create-user not attempted: HTTP 500: x", 500, pf.EVIDENCE_NOT_SENT),
+        ("FAILED", "Posting raised Timeout; retryable.", None, pf.EVIDENCE_UNKNOWN),
+        ("FAILED", "{}", None, pf.EVIDENCE_UNKNOWN),
+    ],
+)
+def test_create_user_row_evidence(status, message, http, evidence):
+    assert pf.create_user_row_evidence(status, message, http) == evidence
 
 
 def test_lookup_failure_message_prefix_still_matches_classifier():

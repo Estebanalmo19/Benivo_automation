@@ -380,7 +380,7 @@ POSTING_RESULTS_COLUMNS = [
     "Candidate",
     "Application EID",
     "Create User Result",
-    "Create User Calls",
+    "Create User Audit Rows",
     "HTTP Status",
     "Failure Stage",
     "Failure Class",
@@ -1094,8 +1094,8 @@ def _build_posting_results_row(
         "Candidate": _candidate_name(candidate) or application_eid,
         "Application EID": application_eid,
         "Create User Result": create_row["status"] if create_row else NOT_ATTEMPTED,
-        # >1 only for the controlled phone-free retry (both calls audited).
-        "Create User Calls": (actions.get("_create_user_calls") or {}).get("count", 0),
+        # Audit rows, not API calls: >1 only for the controlled phone-free retry.
+        "Create User Audit Rows": (actions.get("_create_user_calls") or {}).get("count", 0),
         "HTTP Status": create_row.get("http_status_code") if create_row else None,
         **_failure_columns(create_row),
         "Case Update Result": case_row["status"] if case_row else NOT_ATTEMPTED,
@@ -1492,10 +1492,14 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
             "Failure Stage says where an attempt stopped: PRE_VALIDATION (blocked before calling Benivo, e.g. no "
             "office mapping), DUPLICATE_CHECK (the Benivo user lookup failed, so nothing was created), CREATE_USER "
             "(Benivo answered with an error), UNEXPECTED_ERROR (the outcome is unknown) or ENRICHMENT (a Case "
-            "update). Failure Class says what happens next: PERMANENT_VALIDATION -- Benivo rejected the data; the "
-            "same payload is not sent again until the source data is corrected in Jobvite; RETRYABLE -- a "
-            "temporary or technical problem, retried automatically; AMBIGUOUS -- retried only after a fresh "
-            "duplicate check; PRE_VALIDATION -- re-checked every run once the data gap is fixed. Temporary "
+            "update). Failure Class says what kind of failure it was: PERMANENT_VALIDATION -- Benivo rejected "
+            "the data; RETRYABLE -- a temporary or technical problem; AMBIGUOUS -- the outcome is unknown; "
+            "PRE_VALIDATION -- a local data gap. Retry Policy says what actually happens next. For Create User: "
+            "a rejected payload is not sent again until the source data is corrected in Jobvite, ambiguous "
+            "outcomes are retried only after a fresh duplicate check, and temporary errors are retried. Case "
+            "updates follow their own rules: the Job Title / Home Country Case update is not retried "
+            "automatically, Recruiter / Agency updates are retried by the enrichment retry step up to its attempt "
+            "limit, and HiBob date / Employee ID updates are re-checked on every reconciliation run. Temporary "
             "network errors are never suppressed. Phone numbers are sent only when they are a valid international "
             "(E.164) number -- otherwise the phone is left out; if Benivo rejects a phone number and nothing "
             "else, the candidate is re-checked and created once without it. Attempts counts consecutive failures "
@@ -1503,10 +1507,12 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
         ),
         (
             "Production totals since go-live",
-            "Counted from the audit log since the go-live cutover. Create User Attempts counts every call "
-            "(retries included); Unique Candidates counts people. Created = new Benivo profiles made by the "
-            "automation; Already Existed = a Benivo profile with that email already existed, so nothing was "
-            "created. Candidates Still Failing have no successful result yet.",
+            "Counted from the audit log since the go-live cutover. An audit row is not necessarily a call to "
+            "Benivo's Create User: Already Existed rows only ran the duplicate lookup, and failures blocked "
+            "before Create User (no office mapping, failed duplicate lookup) never called it. Confirmed Create "
+            "User API Responses counts only rows with a recorded Benivo Create User answer; rows whose outcome is "
+            "unknown are shown separately and are not counted as calls. Created = new Benivo profiles made by "
+            "the automation. Candidates Still Failing have no successful result yet.",
         ),
         (
             "Source Health",
@@ -1561,25 +1567,62 @@ def _write_instructions_sheet(ws: Worksheet, banner_text: str) -> None:
     ws.sheet_properties.pageSetUpPr.fitToPage = True
 
 
+def summarize_create_user_rows(rows: List[Dict[str, Any]], resolved_eids: set) -> Dict[str, Any]:
+    """
+    Cumulative CREATE_USER metrics from audit rows. A row is NOT assumed to
+    be an API call: posting_failure_service.create_user_row_evidence() says
+    which rows carry a recorded Create User response. resolved_eids = every
+    application_eid with a terminal (SUCCESS/ALREADY_EXISTS) CREATE_USER row.
+    """
+    evidence = [
+        posting_failure_service.create_user_row_evidence(r.get("status"), r.get("error_message"), r.get("http_status_code"))
+        for r in rows
+    ]
+    failed_eids = {r.get("application_eid") for r in rows if r.get("status") == "FAILED"}
+
+    def count(kind: str) -> int:
+        return evidence.count(kind)
+
+    return {
+        "audit_rows": len(rows),
+        "unique_candidates": len({r.get("application_eid") for r in rows}),
+        "success": count(posting_failure_service.EVIDENCE_CONFIRMED_SUCCESS),
+        "already_exists": count(posting_failure_service.EVIDENCE_LOOKUP_ONLY),
+        "failed_rows": sum(1 for r in rows if r.get("status") == "FAILED"),
+        "confirmed_error_responses": count(posting_failure_service.EVIDENCE_CONFIRMED_ERROR),
+        "not_sent": count(posting_failure_service.EVIDENCE_NOT_SENT),
+        "unknown_outcome": count(posting_failure_service.EVIDENCE_UNKNOWN),
+        "candidates_with_failures": len(failed_eids),
+        "candidates_still_failing": len(failed_eids - set(resolved_eids)),
+        "last_row_at": max((r.get("posted_at") for r in rows if r.get("posted_at")), default=None),
+    }
+
+
 def _cumulative_summary_rows(go_live_at: Optional[datetime], cumulative: Optional[Dict[str, Any]]) -> List[Any]:
-    """Executive Summary: CREATE_USER totals since the Production go-live (post_log_repository.get_cumulative_posting_metrics())."""
+    """Executive Summary: CREATE_USER audit totals since the Production go-live (see summarize_create_user_rows())."""
     rows: List[Any] = [("Production Since Go-Live", SECTION_HEADER)]
 
     if go_live_at is None or cumulative is None:
         rows.append(("Production Totals", "N/A (BENIVO_GO_LIVE_AT not configured)"))
         return rows
 
-    unique = cumulative.get("unique_candidates") or 0
+    unique = cumulative["unique_candidates"]
     rows.extend([
         ("Since", _excel_safe(go_live_at)),
-        ("Create User Attempts (calls, retries included)", cumulative.get("attempts") or 0),
-        ("Unique Candidates Attempted", unique),
-        ("Created In Benivo (SUCCESS)", _count_with_pct(cumulative.get("success") or 0, unique)),
-        ("Already Existed In Benivo (ALREADY_EXISTS)", _count_with_pct(cumulative.get("already_exists") or 0, unique)),
-        ("Failed Attempts", cumulative.get("failed_attempts") or 0),
-        ("Candidates With At Least One Failure", cumulative.get("candidates_with_failures") or 0),
-        ("Candidates Still Failing (no success yet)", cumulative.get("candidates_still_failing") or 0),
-        ("Last Create User Attempt", _excel_safe(cumulative.get("last_attempt_at")) or "None yet"),
+        ("Create User Audit Rows (all outcomes)", cumulative["audit_rows"]),
+        ("Unique Candidates With Create User Audit Rows", unique),
+        ("Created In Benivo (SUCCESS)", _count_with_pct(cumulative["success"], unique)),
+        ("Already Existed In Benivo (ALREADY_EXISTS -- lookup only, no Create User call)",
+         _count_with_pct(cumulative["already_exists"], unique)),
+        ("Failed Audit Rows", cumulative["failed_rows"]),
+        ("Failed -- Benivo Create User Returned An Error", cumulative["confirmed_error_responses"]),
+        ("Failed -- Blocked Before Create User (pre-validation / duplicate check)", cumulative["not_sent"]),
+        ("Failed -- Outcome Unknown (exception, no HTTP response recorded)", cumulative["unknown_outcome"]),
+        ("Confirmed Create User API Responses (SUCCESS + Benivo errors)",
+         cumulative["success"] + cumulative["confirmed_error_responses"]),
+        ("Candidates With At Least One Failure", cumulative["candidates_with_failures"]),
+        ("Candidates Still Failing (no success yet)", cumulative["candidates_still_failing"]),
+        ("Latest Create User Audit Row", _excel_safe(cumulative["last_row_at"]) or "None yet"),
     ])
     return rows
 
@@ -1901,7 +1944,11 @@ def generate_reports(
         1 for r in outstanding_failure_rows if r["Failure Class"] == posting_failure_service.CLASS_PERMANENT_VALIDATION
     )
 
-    cumulative = post_log_repository.get_cumulative_posting_metrics(go_live_at) if go_live_at else None
+    cumulative = (
+        summarize_create_user_rows(post_log_repository.get_create_user_rows_since(go_live_at), terminal_eids)
+        if go_live_at
+        else None
+    )
 
     source_health = source_health_service.collect_source_health(execution_timestamp)
     source_health_rows = [_build_source_health_row(h) for h in source_health]
@@ -1965,7 +2012,7 @@ def generate_reports(
         ("Agency-Sourced (Ready To Post)", _count_with_pct(agency_sourced_ready_to_post_count, ready_to_post_count)),
         ("Outstanding Failures (all actions)", len(outstanding_failure_rows)),
         ("Outstanding Create User Failures", outstanding_create_user_failures),
-        ("Outstanding Permanent Validation Failures", outstanding_permanent_failures),
+        ("Outstanding Permanent Validation Failures (all actions)", outstanding_permanent_failures),
         *_cumulative_summary_rows(go_live_at, cumulative),
         *_source_health_summary_rows(source_health),
         ("Country Source Distribution", SECTION_HEADER),
